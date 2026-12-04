@@ -1,9 +1,19 @@
 name: astrbot_plugin_daily_bonds
 display_name: 今日姻缘
 desc: QQ 群内的每日姻缘与群友关系玩法
-version: 0.5.0
+version: 0.5.1
 author: confess233
 repo: https://github.com/conFess233/astrbot_plugin_daily_bonds
+category: entertainment
 support_platforms:
     - aiocqhttp
 astrbot_version: ">=4.29.0"
+views:
+    - name: manage
+      title: 今日姻缘管理
+      description: 配置、角色池、群数据与维护
+tags:
+    - 今日姻缘
+    - 娶群友
+    - 活跃度统计
+    - 群友关系

@@ -977,8 +977,8 @@ document.querySelectorAll("button[data-query]").forEach((button) => button.addEv
     else if (kind === "quota") {
       if (!userId) { nudge($("#data-user")); throw new Error("用户配额查询需要填写用户 ID。"); }
       endpoint = `users/${encodeURIComponent(userId)}/quota`; params.mode = mode;
-    } else if (kind === "intimacy") { if (userId) params.source_id = userId; }
-    else if (kind === "activity") { params.window_days = $("#data-window").value; if (userId) params.user_id = userId; }
+    } else if (kind === "intimacy") { endpoint = "statistics/intimacy"; if (userId) params.source_id = userId; }
+    else if (kind === "activity") { endpoint = "statistics/activity"; params.window_days = $("#data-window").value; if (userId) params.user_id = userId; }
     else if (kind === "invites") params.state = "pending";
     else if (kind === "sentiment") endpoint = "sentiment/batches";
     if (["invites", "history", "sentiment"].includes(kind) && userId) throw new Error("此查询接口不支持用户过滤，请清空用户 ID 后按群查询。");
