@@ -7,3 +7,7 @@ repo: https://github.com/conFess233/astrbot_plugin_daily_bonds
 support_platforms:
     - aiocqhttp
 astrbot_version: ">=4.29.0"
+views:
+    - name: manage
+      title: 今日姻缘管理
+      description: 配置、角色池、群数据与维护
