@@ -1,4 +1,4 @@
-"""版本迁移：查看迁移报告，以及把 0.1.x 数据库一键导入并迁移到当前版本。
+"""版本迁移：查看迁移报告，以及把单独的数据库文件导入并迁移到当前版本。
 
 完整备份 ZIP 继续使用“完整恢复”；这里处理单独的 SQLite 文件，例如升级前自动
 生成的 `backups/pre-migration-*.sqlite3` 或旧版本的 `state.sqlite3`。
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models.errors import InvalidInputError, StorageError
-from .config_upgrade import is_legacy, upgrade_config
+from .schema import BASELINE_VERSION
 from .storage import SQLiteStorage
 
 _PLAN_TTL_SECONDS = 1800
@@ -202,26 +202,21 @@ class MigrationService:
                     "SELECT version,checksum FROM schema_migrations ORDER BY version"
                 )
             ]
+            if applied and applied[-1]["version"] < BASELINE_VERSION:
+                raise InvalidInputError(
+                    "这个数据库来自 0.4.0 之前的版本：请先用 0.5.1 打开它完成升级，再导入。"
+                )
             if not self.storage.accepts_migration_chain(applied):
                 raise InvalidInputError(
                     "数据库迁移记录无法识别，可能来自更新或未知的版本。"
                 )
-            notes: dict[str, list[str]] = {}
-            for row in connection.execute("SELECT scope_key,value_json FROM settings"):
-                value = json.loads(row["value_json"])
-                if is_legacy(value):
-                    notes[row["scope_key"]] = upgrade_config(
-                        value, sparse=row["scope_key"] != "global"
-                    )[1]
 
             def count(sql: str) -> int:
                 return int(connection.execute(sql).fetchone()[0])
 
             return {
                 "version": applied[-1]["version"],
-                "target_version": len(
-                    list(self.storage.schema_path.glob("[0-9][0-9][0-9]_*.sql"))
-                ),
+                "target_version": self.storage.schema_version,
                 "scopes": count("SELECT COUNT(*) FROM scopes"),
                 "active_relationships": count(
                     "SELECT COUNT(*) FROM relationships WHERE state='active'"
@@ -229,7 +224,6 @@ class MigrationService:
                 "characters": count(
                     "SELECT COUNT(*) FROM characters WHERE deleted_at IS NULL"
                 ),
-                "settings_notes": notes,
             }
         except sqlite3.DatabaseError as exc:
             raise InvalidInputError(f"无法读取数据库文件：{exc}") from exc

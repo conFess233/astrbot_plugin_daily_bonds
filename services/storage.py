@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
-import re
 import sqlite3
 import threading
 import uuid
@@ -16,18 +14,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..models.errors import ConfigurationError, StorageError
+from ..models.errors import StorageError
 from ..models.scope import Scope
-from .config_upgrade import (
-    LEGACY_MESSAGES,
-    SUPERSEDED_MESSAGES,
-    convert_quotes,
-    is_legacy,
-    refresh_superseded_messages,
-    refresh_superseded_values,
-    upgrade_config,
-)
-from .message_merge import PATH_LABELS, merge_messages
+from .schema import Migrator
 from .settings import (
     GLOBAL_ONLY_FIELDS,
     SCOPE_OVERRIDABLE,
@@ -37,12 +26,6 @@ from .settings import (
     validate_config,
 )
 
-_SCHEMA_VERSION = 23
-_LOCAL_MIGRATION_CHECKSUMS = (
-    "7c44e263ca99da770dd7d61d0aaa0cf5a5e879f1869d0a44dffc458db7e829d2",
-    "bea912981c68fffc7c18e220f0b941441a2a390b606418e4ae27f0c5afeed4c6",
-    "a939983fc85a3e652fe573ef935e5b342204724174290ad22409ace8f1ec24a7",
-)
 _NAMESPACE = uuid.UUID("1dc04dd2-af4f-4585-b350-0aa574597b9f")
 
 
@@ -55,6 +38,7 @@ class SQLiteStorage:
             schema_path
             or Path(__file__).resolve().parents[1] / "resources" / "migrations"
         )
+        self.migrator = Migrator(self.schema_path)
         self.connection: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         # 只读连接单独加锁：sqlite3 连接不能被多个线程同时使用。
@@ -312,7 +296,7 @@ class SQLiteStorage:
                 (
                     key,
                     revision,
-                    _SCHEMA_VERSION,
+                    self.schema_version,
                     json.dumps(saved, ensure_ascii=False, allow_nan=False),
                     now,
                     updated_by,
@@ -540,185 +524,19 @@ class SQLiteStorage:
             )
         return relation_id
 
+    @property
+    def schema_version(self) -> int:
+        """插件支持的最新数据库迁移版本。"""
+
+        return self.migrator.latest
+
     def accepts_migration_chain(self, applied: list[dict[str, Any]]) -> bool:
-        """识别远端或已发布本地分支的完整迁移链，用于恢复预检。"""
-        files = sorted(self.schema_path.glob("[0-9][0-9][0-9]_*.sql"))
-        expected = [
-            {"version": version, "sha256": set(_checksum_variants(path))}
-            for version, path in enumerate(files, 1)
-        ]
-        if not 8 <= len(applied) <= _SCHEMA_VERSION:
-            return False
-        if (
-            len(applied) <= 11
-            and applied[8:]
-            and applied[8]["sha256"] == _LOCAL_MIGRATION_CHECKSUMS[0]
-        ):
-            expected = expected[:8] + [
-                {"version": version, "sha256": {checksum}}
-                for version, checksum in enumerate(_LOCAL_MIGRATION_CHECKSUMS, 9)
-            ]
-        return len(applied) <= len(expected) and all(
-            item["version"] == want["version"] and item["sha256"] in want["sha256"]
-            for item, want in zip(applied, expected, strict=False)
-        )
+        """识别备份或导入文件里的迁移记录，用于恢复预检。"""
+
+        return self.migrator.accepts(applied)
 
     def _migrate(self) -> None:
-        connection = self._connection()
-        migration_dir = self.schema_path
-        migration_files = [
-            migration_dir / "001_initial.sql",
-            migration_dir / "002_catalog_packs.sql",
-            migration_dir / "003_web_request_dedup.sql",
-            migration_dir / "004_catalog_admin.sql",
-            migration_dir / "005_admin_correction_preflights.sql",
-            migration_dir / "006_period_resets.sql",
-            migration_dir / "007_steal_slots.sql",
-            migration_dir / "008_catalog_sync.sql",
-            migration_dir / "009_admin_set_wife.sql",
-            migration_dir / "010_designated_slots.sql",
-            migration_dir / "011_activity_days.sql",
-            migration_dir / "012_message_templates.sql",
-            migration_dir / "013_relationship_sources.sql",
-            migration_dir / "014_v2_settings_collection.sql",
-            migration_dir / "015_split_intimacy_rank.sql",
-            migration_dir / "016_cleanup_and_decay.sql",
-            migration_dir / "017_remove_redraw_credits.sql",
-            migration_dir / "018_sentiment_daily.sql",
-            migration_dir / "019_scope_identity.sql",
-            migration_dir / "020_refresh_defaults.sql",
-            migration_dir / "021_refresh_defaults.sql",
-            migration_dir / "022_message_merge.sql",
-            migration_dir / "023_quote_default.sql",
-        ]
-        # 需要在 SQL 之后、同一事务内执行的 Python 数据迁移。
-        hooks = {
-            14: _upgrade_settings_v2,
-            17: _upgrade_v17,
-            19: _upgrade_v19,
-            20: _upgrade_v20,
-            21: _upgrade_v20,
-            22: _upgrade_v22,
-            23: _upgrade_v23,
-        }
-        variants = [_checksum_variants(path) for path in migration_files]
-        # 新库记录 LF 版本；校验时同时接受 CRLF 检出得到的旧记录。
-        checksums = [lf for lf, _crlf in variants]
-        try:
-            has_migrations = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-            ).fetchone()
-            if has_migrations:
-                versions = connection.execute(
-                    "SELECT version FROM schema_migrations ORDER BY version"
-                ).fetchall()
-                current = max((int(row["version"]) for row in versions), default=0)
-            else:
-                current = 0
-            if current > _SCHEMA_VERSION:
-                raise StorageError(
-                    f"数据库版本 {current} 高于插件支持版本 {_SCHEMA_VERSION}。"
-                )
-            applied = (
-                {
-                    int(row["version"]): row["checksum"]
-                    for row in connection.execute(
-                        "SELECT version,checksum FROM schema_migrations"
-                    ).fetchall()
-                }
-                if has_migrations
-                else {}
-            )
-            if applied.get(9) == _LOCAL_MIGRATION_CHECKSUMS[0]:
-                # 兼容已发布的本地分支：9～11 顺延，保留其数据与已执行的迁移。
-                if (
-                    current > 11
-                    or any(
-                        applied.get(version) not in variants[version - 1]
-                        for version in range(1, 9)
-                    )
-                    or any(
-                        applied.get(version) != _LOCAL_MIGRATION_CHECKSUMS[version - 9]
-                        for version in range(9, current + 1)
-                    )
-                ):
-                    raise StorageError("本地分支迁移校验和无效，已保留原数据库。")
-                connection.execute("BEGIN IMMEDIATE")
-                for version in range(current, 8, -1):
-                    connection.execute(
-                        "UPDATE schema_migrations SET version=?,checksum=? WHERE version=?",
-                        (version + 1, checksums[version], version),
-                    )
-                connection.execute(
-                    "INSERT INTO schema_migrations(version,applied_at,checksum) VALUES(9,unixepoch(),?)",
-                    (checksums[8],),
-                )
-                connection.execute("DROP INDEX uq_active_subject")
-                connection.execute(
-                    "CREATE UNIQUE INDEX uq_active_subject ON relationships(scope_id,period_id,mode,subject_id) WHERE state='active' AND slot_kind<>'designated' AND mode IN ('husband','member')"
-                )
-                connection.execute(
-                    "CREATE UNIQUE INDEX uq_active_wife_owner_subject ON relationships(scope_id,period_id,owner_id,subject_id) WHERE state='active' AND mode='wife' AND slot_kind<>'designated'"
-                )
-                if connection.execute("PRAGMA foreign_key_check").fetchone():
-                    raise StorageError("分支迁移的外键校验失败，已保留原数据库。")
-                connection.commit()
-                current += 1
-                applied = {
-                    int(row["version"]): row["checksum"]
-                    for row in connection.execute(
-                        "SELECT version,checksum FROM schema_migrations"
-                    )
-                }
-            for version in range(1, current + 1):
-                if (
-                    version not in applied
-                    or applied[version] not in variants[version - 1]
-                ):
-                    raise StorageError(f"数据库迁移 {version} 的校验和无效。")
-            if 0 < current < _SCHEMA_VERSION:
-                self._backup_before_migration(current)
-            for version in range(current + 1, _SCHEMA_VERSION + 1):
-                migration = migration_files[version - 1].read_text(encoding="utf-8")
-                rebuild = version == 10
-                hook = hooks.get(version)
-                if rebuild:
-                    # SQLite 重建被其他表引用的父表，FK 开关必须在 BEGIN 之前设置。
-                    connection.execute("PRAGMA foreign_keys=OFF")
-                script = (
-                    "BEGIN IMMEDIATE;\n"
-                    + migration
-                    + f"\nINSERT INTO schema_migrations(version,applied_at,checksum) VALUES({version},unixepoch(),'{checksums[version - 1]}');\n"
-                    + ("" if rebuild or hook else "COMMIT;")
-                )
-                if hook:
-                    try:
-                        connection.executescript(script)
-                        hook(connection, current)
-                        connection.commit()
-                    finally:
-                        if connection.in_transaction:
-                            connection.rollback()
-                    continue
-                try:
-                    connection.executescript(script)
-                    if rebuild:
-                        if connection.execute("PRAGMA foreign_key_check").fetchone():
-                            raise StorageError(
-                                "关系槽位迁移的外键校验失败，已保留原数据。"
-                            )
-                        connection.commit()
-                finally:
-                    if rebuild:
-                        if connection.in_transaction:
-                            connection.rollback()
-                        connection.execute("PRAGMA foreign_keys=ON")
-        except Exception as exc:
-            if connection.in_transaction:
-                connection.rollback()
-            if isinstance(exc, StorageError):
-                raise
-            raise StorageError(f"SQLite 迁移失败：{exc}") from exc
+        self.migrator.migrate(self._connection(), self._backup_before_migration)
 
     def _backup_before_migration(self, current: int) -> None:
         """升级前复制一份完整数据库，迁移失败或需回退时可在管理页恢复。"""
@@ -763,46 +581,6 @@ def _next_boundary_after(timestamp: int, reset_at: time, zone: ZoneInfo) -> int:
     return int(candidate.timestamp())
 
 
-def _checksum_variants(path: Path) -> tuple[str, str]:
-    """迁移文件按 LF 与 CRLF 两种换行计算的校验和。
-
-    Windows 检出可能把换行改成 CRLF，已发布实例记录的是 LF 版本。
-    """
-
-    data = path.read_bytes().replace(b"\r\n", b"\n")
-    return (
-        hashlib.sha256(data).hexdigest(),
-        hashlib.sha256(data.replace(b"\n", b"\r\n")).hexdigest(),
-    )
-
-
-def _upgrade_v17(connection: sqlite3.Connection, _from_version: int) -> None:
-    """未用的补抽资格折算为返还次数后删表；刷新已保存配置里的文案。
-
-    已保存配置里删除废弃文案，仍是旧默认值的文案换成当前默认值。
-    """
-
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='redraw_credits'"
-    ).fetchone():
-        connection.execute(
-            """UPDATE daily_counters SET normal_draws=MAX(0,normal_draws-(
-                 SELECT COUNT(*) FROM redraw_credits c WHERE c.state='available'
-                 AND c.scope_id=daily_counters.scope_id AND c.period_id=daily_counters.period_id
-                 AND c.mode=daily_counters.mode AND c.user_id=daily_counters.user_id))"""
-        )
-        connection.execute("DROP TABLE redraw_credits")
-    for row in connection.execute(
-        "SELECT scope_key,value_json FROM settings"
-    ).fetchall():
-        value = json.loads(row["value_json"])
-        if refresh_superseded_messages(value):
-            connection.execute(
-                "UPDATE settings SET value_json=? WHERE scope_key=?",
-                (json.dumps(value, ensure_ascii=False), row["scope_key"]),
-            )
-
-
 def _scope_by_account(
     db: sqlite3.Connection, self_id: str, group_id: str
 ) -> int | None:
@@ -814,235 +592,3 @@ def _scope_by_account(
         (self_id, group_id),
     ).fetchone()
     return int(row["id"]) if row else None
-
-
-def merge_duplicate_scopes(connection: sqlite3.Connection) -> list[tuple[int, int]]:
-    """把同一机器人号、同一个群的多个作用域合并到最近活跃的那个。
-
-    只合并长期累积的数据：亲密度与图鉴次数相加，活跃度记录取并集；按周期计的
-    关系、次数和操作记录留在旧作用域作为历史，随历史清理删除。旧作用域的群级
-    配置在目标没有群级配置时转给目标。返回 (旧, 新) 列表。
-    """
-
-    groups = connection.execute(
-        """SELECT self_id, group_id FROM scopes WHERE merged_into IS NULL
-           GROUP BY self_id, group_id HAVING COUNT(*) > 1"""
-    ).fetchall()
-    merged: list[tuple[int, int]] = []
-    for group in groups:
-        rows = connection.execute(
-            """SELECT s.id, COALESCE((SELECT MAX(p.observed_at) FROM processed_events p
-                                      WHERE p.scope_id=s.id), s.created_at) AS seen
-               FROM scopes s
-               WHERE s.self_id=? AND s.group_id=? AND s.merged_into IS NULL
-               ORDER BY seen DESC, s.id DESC""",
-            (group["self_id"], group["group_id"]),
-        ).fetchall()
-        target = int(rows[0]["id"])
-        for row in rows[1:]:
-            _merge_scope_data(connection, int(row["id"]), target)
-            merged.append((int(row["id"]), target))
-    return merged
-
-
-def _merge_scope_data(connection: sqlite3.Connection, source: int, target: int) -> None:
-    connection.execute(
-        """INSERT INTO intimacy_edges(scope_id,source_id,target_id,score,updated_at)
-           SELECT ?,source_id,target_id,score,updated_at FROM intimacy_edges WHERE scope_id=?
-           ON CONFLICT(scope_id,source_id,target_id) DO UPDATE SET
-             score=intimacy_edges.score+excluded.score,
-             updated_at=MAX(intimacy_edges.updated_at,excluded.updated_at)""",
-        (target, source),
-    )
-    connection.execute(
-        """INSERT INTO collection_entries(scope_id,owner_id,mode,character_id,times,first_at,last_at)
-           SELECT ?,owner_id,mode,character_id,times,first_at,last_at
-           FROM collection_entries WHERE scope_id=?
-           ON CONFLICT(scope_id,owner_id,mode,character_id) DO UPDATE SET
-             times=collection_entries.times+excluded.times,
-             first_at=MIN(collection_entries.first_at,excluded.first_at),
-             last_at=MAX(collection_entries.last_at,excluded.last_at)""",
-        (target, source),
-    )
-    connection.execute(
-        """INSERT INTO activity_seconds(scope_id,user_id,observed_second,message_count)
-           SELECT ?,user_id,observed_second,message_count FROM activity_seconds WHERE scope_id=?
-           ON CONFLICT(scope_id,user_id,observed_second) DO UPDATE SET
-             message_count=activity_seconds.message_count+excluded.message_count""",
-        (target, source),
-    )
-    connection.execute(
-        """INSERT OR IGNORE INTO activity_pokes(scope_id,user_id,observed_second)
-           SELECT ?,user_id,observed_second FROM activity_pokes WHERE scope_id=?""",
-        (target, source),
-    )
-    for table in (
-        "intimacy_edges",
-        "collection_entries",
-        "activity_seconds",
-        "activity_pokes",
-    ):
-        connection.execute(f"DELETE FROM {table} WHERE scope_id=?", (source,))
-    if not connection.execute(
-        "SELECT 1 FROM settings WHERE scope_key=?", (f"scope:{target}",)
-    ).fetchone():
-        connection.execute(
-            "UPDATE settings SET scope_key=? WHERE scope_key=?",
-            (f"scope:{target}", f"scope:{source}"),
-        )
-    connection.execute("UPDATE scopes SET merged_into=? WHERE id=?", (target, source))
-
-
-def _upgrade_v19(connection: sqlite3.Connection, _from_version: int) -> None:
-    """迁移 019：合并平台适配器改名前后留下的重复作用域。"""
-
-    merge_duplicate_scopes(connection)
-
-
-def _upgrade_v20(connection: sqlite3.Connection, _from_version: int) -> None:
-    """迁移 020：已保存配置里仍是旧默认值的文案与参数换成当前默认值。"""
-
-    for row in connection.execute(
-        "SELECT scope_key,value_json FROM settings"
-    ).fetchall():
-        value = json.loads(row["value_json"])
-        messages = refresh_superseded_messages(value)
-        values = refresh_superseded_values(value)
-        if messages or values:
-            connection.execute(
-                "UPDATE settings SET value_json=? WHERE scope_key=?",
-                (json.dumps(value, ensure_ascii=False), row["scope_key"]),
-            )
-
-
-def _upgrade_v22(connection: sqlite3.Connection, from_version: int) -> None:
-    """迁移 022：合并、拆分回复文案条目，并写一份升级报告给管理员。"""
-
-    history = {"legacy": LEGACY_MESSAGES, "superseded": SUPERSEDED_MESSAGES}
-    report: dict[str, list[str]] = {}
-    for row in connection.execute(
-        "SELECT scope_key,value_json FROM settings"
-    ).fetchall():
-        value = json.loads(row["value_json"])
-        before = json.dumps(value, ensure_ascii=False, sort_keys=True)
-        notes = merge_messages(value, history, PATH_LABELS)
-        notes += _drop_invalid_merged_texts(value)
-        if json.dumps(value, ensure_ascii=False, sort_keys=True) != before:
-            connection.execute(
-                "UPDATE settings SET value_json=? WHERE scope_key=?",
-                (json.dumps(value, ensure_ascii=False), row["scope_key"]),
-            )
-        if notes:
-            report[row["scope_key"]] = notes
-    if from_version and report:
-        connection.execute(
-            "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,unixepoch())",
-            (
-                str(uuid.uuid4()),
-                "database",
-                from_version,
-                _SCHEMA_VERSION,
-                json.dumps({"settings": report}, ensure_ascii=False),
-            ),
-        )
-
-
-def _upgrade_v23(connection: sqlite3.Connection, from_version: int) -> None:
-    """迁移 023：引用改为全局默认加单条 default / on / off，写升级报告。"""
-
-    rows = connection.execute(
-        "SELECT scope_key,value_json FROM settings ORDER BY scope_key<>'global'"
-    ).fetchall()
-    report: dict[str, list[str]] = {}
-    global_default: bool | None = None
-    for row in rows:
-        value = json.loads(row["value_json"])
-        if row["scope_key"] == "global":
-            global_default, notes = convert_quotes(value)
-        else:
-            _default, notes = convert_quotes(value, bool(global_default))
-        connection.execute(
-            "UPDATE settings SET value_json=? WHERE scope_key=?",
-            (json.dumps(value, ensure_ascii=False), row["scope_key"]),
-        )
-        if notes:
-            report[row["scope_key"]] = notes
-    if from_version and report:
-        connection.execute(
-            "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,unixepoch())",
-            (
-                str(uuid.uuid4()),
-                "database",
-                from_version,
-                _SCHEMA_VERSION,
-                json.dumps({"settings": report}, ensure_ascii=False),
-            ),
-        )
-
-
-def _drop_invalid_merged_texts(value: dict[str, Any]) -> list[str]:
-    """合并后的自定义文案若用了新条目不支持的变量，改回默认文案并说明。"""
-
-    notes: list[str] = []
-    for _attempt in range(len(PATH_LABELS)):
-        try:
-            # 引用开关的类型在迁移 023 才转换，这里按转换后的样子校验。
-            candidate = copy.deepcopy(value)
-            convert_quotes(candidate, False)
-            validate_config(merge_sparse(default_config(), candidate))
-            return notes
-        except ConfigurationError as exc:
-            match = re.search(r"messages\.(results|errors)\.([a-z_]+)", str(exc))
-            entries = (
-                (value.get("messages") or {}).get(match.group(1)) if match else None
-            )
-            if (
-                not match
-                or not isinstance(entries, dict)
-                or match.group(2) not in entries
-            ):
-                raise
-            entry = entries[match.group(2)]
-            for field in ("text", "alternatives"):
-                if isinstance(entry, dict):
-                    entry.pop(field, None)
-            path = f"{match.group(1)}.{match.group(2)}"
-            notes.append(
-                f"{PATH_LABELS.get(path, path)}：合并来的自定义文案无法使用（{exc}），已改回默认文案。"
-            )
-    return notes
-
-
-def _upgrade_settings_v2(connection: sqlite3.Connection, from_version: int) -> None:
-    """迁移 014：把 schema 1 的全局设置与群级覆盖转换为 schema 2 并记录报告。"""
-
-    report: dict[str, list[str]] = {}
-    rows = connection.execute("SELECT scope_key,value_json FROM settings").fetchall()
-    for row in rows:
-        value = json.loads(row["value_json"])
-        if not is_legacy(value):
-            continue
-        sparse = row["scope_key"] != "global"
-        upgraded, notes = upgrade_config(value, sparse=sparse)
-        merged = merge_sparse(default_config(), upgraded)
-        validate_config(merged)
-        connection.execute(
-            "UPDATE settings SET value_json=?,schema_version=? WHERE scope_key=?",
-            (
-                json.dumps(upgraded, ensure_ascii=False, allow_nan=False),
-                _SCHEMA_VERSION,
-                row["scope_key"],
-            ),
-        )
-        report[row["scope_key"]] = notes
-    if from_version:
-        connection.execute(
-            "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,unixepoch())",
-            (
-                str(uuid.uuid4()),
-                "database",
-                from_version,
-                _SCHEMA_VERSION,
-                json.dumps({"settings": report}, ensure_ascii=False),
-            ),
-        )
