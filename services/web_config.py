@@ -14,11 +14,10 @@ from astrbot.api import logger
 from astrbot.api.web import json_response, request
 
 from ..models.errors import ConfigurationError, InvalidInputError, StorageError
+from .config_schema import check_scope_override
 from .message_templates import template_fields
 from .message_usage import message_defaults, message_usage
 from .settings import (
-    GLOBAL_ONLY_FIELDS,
-    SCOPE_OVERRIDABLE,
     effective_config,
     validate_config,
 )
@@ -257,7 +256,7 @@ class ConfigRoutes:
             sparse = supplied_override
             if effective_config(global_value, sparse) != draft:
                 raise ConfigurationError("群覆盖与配置草稿不一致，请刷新后重试。")
-            _validate_scope_override(sparse)
+            check_scope_override(sparse)
         else:
             raise ConfigurationError("群覆盖必须是对象。")
         effective = effective_config(global_value, sparse)
@@ -332,14 +331,3 @@ def _sparse_diff(base: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str,
         elif changed != base_value:
             difference[key] = changed
     return difference
-
-
-def _validate_scope_override(value: Mapping[str, Any]) -> None:
-    if set(value) - SCOPE_OVERRIDABLE:
-        raise ConfigurationError("群覆盖包含仅允许全局设置的字段。")
-    access = value.get("access", {})
-    if not isinstance(access, dict) or set(access) - {"users", "extra_bot_ids"}:
-        raise ConfigurationError("群覆盖只能设置用户规则和补充机器人名单。")
-    for section, fields in GLOBAL_ONLY_FIELDS.items():
-        if isinstance(value.get(section), dict) and set(value[section]) & fields:
-            raise ConfigurationError(f"群覆盖不能设置 {section} 的全局资源参数。")

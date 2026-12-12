@@ -270,9 +270,9 @@ def _default_messages() -> dict[str, Any]:
         Path(__file__).resolve().parents[1]
         / "resources"
         / "defaults"
-        / "default-config.json"
+        / "messages.json"
     )
-    return json.loads(path.read_text(encoding="utf-8"))["messages"]
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def template_fields() -> dict[str, dict[str, Any]]:

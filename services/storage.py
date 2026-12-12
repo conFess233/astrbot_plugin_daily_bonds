@@ -14,12 +14,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..models.errors import StorageError
+from ..models.errors import ConfigurationError, StorageError
 from ..models.scope import Scope
+from .config_schema import check_scope_override
 from .schema import Migrator
 from .settings import (
-    GLOBAL_ONLY_FIELDS,
-    SCOPE_OVERRIDABLE,
     default_config,
     effective_config,
     merge_sparse,
@@ -271,18 +270,10 @@ class SQLiteStorage:
                 validate_config(value)
                 saved = dict(value)
             else:
-                if set(value) - SCOPE_OVERRIDABLE:
-                    raise StorageError("群覆盖包含仅允许全局设置的字段。")
-                if "access" in value and set(value["access"]) - {
-                    "users",
-                    "extra_bot_ids",
-                }:
-                    raise StorageError("群覆盖只能设置用户规则和补充机器人名单。")
-                for section, fields in GLOBAL_ONLY_FIELDS.items():
-                    if isinstance(value.get(section), Mapping) and (
-                        set(value[section]) & fields
-                    ):
-                        raise StorageError(f"群覆盖不能设置 {section} 的全局资源参数。")
+                try:
+                    check_scope_override(value)
+                except ConfigurationError as exc:
+                    raise StorageError(str(exc)) from exc
                 defaults = default_config()
                 merged = merge_sparse(defaults, value)
                 validate_config(merged)
