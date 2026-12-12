@@ -311,12 +311,12 @@ class AdminQueryService:
                 args.append(user_id)
             rows = db.execute(
                 f"""SELECT user_id,MIN(observed_second) AS first_observed,MAX(observed_second) AS last_observed
-                    FROM activity_seconds WHERE scope_id=? AND observed_second>? AND observed_second<=?{user_clause}
+                    FROM activity_seconds WHERE scope_id=? AND observed_second>? AND observed_second<=? AND message_count>0{user_clause}
                     GROUP BY user_id""",
                 args,
             ).fetchall()
             coverage = db.execute(
-                f"SELECT MIN(observed_second),MAX(observed_second),SUM(message_count) FROM activity_seconds WHERE scope_id=? AND observed_second>? AND observed_second<=?{user_clause}",
+                f"SELECT MIN(observed_second),MAX(observed_second),SUM(message_count) FROM activity_seconds WHERE scope_id=? AND observed_second>? AND observed_second<=? AND message_count>0{user_clause}",
                 args,
             ).fetchone()
         bounds = {row["user_id"]: row for row in rows}

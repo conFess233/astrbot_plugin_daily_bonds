@@ -180,7 +180,7 @@ class StatisticsService:
                 rows = db.execute(
                     """SELECT user_id,SUM(messages) AS messages,COUNT(DISTINCT day) AS days FROM (
                        SELECT user_id,message_count AS messages,(observed_second-?)/86400 AS day
-                       FROM activity_seconds WHERE scope_id=? AND observed_second>=? AND observed_second<?
+                       FROM activity_seconds WHERE scope_id=? AND observed_second>=? AND observed_second<? AND message_count>0
                        UNION ALL SELECT user_id,0,(observed_second-?)/86400 FROM activity_pokes
                        WHERE scope_id=? AND observed_second>=? AND observed_second<?)
                        GROUP BY user_id""",
@@ -196,7 +196,7 @@ class StatisticsService:
                     rows = db.execute(
                         """SELECT user_id,SUM(messages) AS messages FROM (
                            SELECT user_id,message_count AS messages FROM activity_seconds
-                           WHERE scope_id=? AND observed_second>=? AND observed_second<?
+                           WHERE scope_id=? AND observed_second>=? AND observed_second<? AND message_count>0
                            UNION ALL SELECT user_id,0 FROM activity_pokes
                            WHERE scope_id=? AND observed_second>=? AND observed_second<?)
                            GROUP BY user_id""",

@@ -444,6 +444,12 @@ class AdminCorrectionService:
                 "INSERT INTO intimacy_edges(scope_id,source_id,target_id,score,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(scope_id,source_id,target_id) DO UPDATE SET score=excluded.score,updated_at=excluded.updated_at",
                 (scope_id, spec["source_id"], spec["target_id"], spec["score"], now),
             )
+        elif action == "activity_set" and spec["message_count"] == 0:
+            # 改成 0 条等于该秒没有发言：删除记录，否则仍会计入活跃天数。
+            db.execute(
+                "DELETE FROM activity_seconds WHERE scope_id=? AND user_id=? AND observed_second=?",
+                (scope_id, spec["user_id"], spec["observed_second"]),
+            )
         elif action == "activity_set":
             db.execute(
                 "INSERT INTO activity_seconds(scope_id,user_id,observed_second,message_count) VALUES(?,?,?,?) ON CONFLICT(scope_id,user_id,observed_second) DO UPDATE SET message_count=excluded.message_count",
