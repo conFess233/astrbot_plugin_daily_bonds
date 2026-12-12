@@ -554,99 +554,106 @@ class MaintenanceService:
         return digest.hexdigest()
 
     def _build_backup(self, now: int) -> Path:
+        """只在复制数据库时占用数据库锁；图片按内容命名、不会改写，读取和打包时不锁，
+        以免图片较多时群消息长时间等待。"""
+
         path = self._temporary_artifact("full-backup-")
         with tempfile.TemporaryDirectory(prefix="daily-bonds-backup-") as temp:
             root = Path(temp)
             database = root / "database.sqlite3"
             with self.storage._lock:
-                source = self.storage._connection()
                 target = sqlite3.connect(database)
-                target.row_factory = sqlite3.Row
                 try:
-                    source.backup(target)
-                    result = target.execute("PRAGMA integrity_check").fetchall()
-                    if len(result) != 1 or result[0][0] != "ok":
-                        raise StorageError("数据库未通过完整性检查，未生成备份。")
-                    schema_rows = target.execute(
-                        "SELECT version,checksum FROM schema_migrations ORDER BY version"
-                    ).fetchall()
-                    media_rows = target.execute(
-                        "SELECT hash,relative_path,byte_size FROM media_blobs ORDER BY hash"
-                    ).fetchall()
-                    configuration_rows = target.execute(
-                        "SELECT scope_key,revision,schema_version FROM settings ORDER BY scope_key"
-                    ).fetchall()
+                    self.storage._connection().backup(target)
                 finally:
                     target.close()
-                members = [("database.sqlite3", database)]
-                for row in media_rows:
-                    raw_relative = str(row["relative_path"])
-                    relative = PurePosixPath(raw_relative)
-                    if (
-                        "\\" in raw_relative
-                        or ":" in raw_relative
-                        or relative.as_posix() != raw_relative
-                        or relative.is_absolute()
-                        or not relative.parts
-                        or any(part in {"", ".", ".."} for part in relative.parts)
-                    ):
-                        raise StorageError("数据库里的图片路径无效，未生成备份。")
-                    media_file = self.media_root.joinpath(*relative.parts)
-                    if any(
-                        parent.is_symlink()
-                        for parent in (media_file, *media_file.parents)
-                        if parent == self.media_root
-                        or self.media_root in parent.parents
-                    ):
-                        raise StorageError("图片目录含有符号链接，无法备份。")
-                    if (
-                        not media_file.is_file()
-                        or media_file.stat().st_size != int(row["byte_size"])
-                        or backup_archive.hash_file(media_file) != row["hash"]
-                    ):
-                        raise StorageError(
-                            f"图片 {row['hash'][:12]} 丢失或损坏，请重新上传后再备份。"
-                        )
-                    members.append(
-                        (media_file.relative_to(self.data_root).as_posix(), media_file)
-                    )
                 _config, configuration_revision = self.storage.get_settings()
-                database_schema = {
-                    "version": max((int(row[0]) for row in schema_rows), default=0),
-                    "migrations": [
-                        {"version": int(row[0]), "sha256": str(row[1])}
-                        for row in schema_rows
-                    ],
-                }
-                manifest = {
-                    "format": backup_archive.BACKUP_FORMAT,
-                    "schema_version": 1,
-                    "created_at": now,
-                    "database_schema": database_schema,
-                    "configuration_versions": [
-                        {
-                            "scope_key": str(row["scope_key"]),
-                            "revision": int(row["revision"]),
-                            "schema_version": int(row["schema_version"]),
-                        }
-                        for row in configuration_rows
-                    ],
-                    "configuration_revision": configuration_revision,
-                    "files": {},
-                }
-                for name, member in members:
-                    manifest["files"][name] = {
-                        "bytes": member.stat().st_size,
-                        "sha256": backup_archive.hash_file(member),
-                    }
-                with zipfile.ZipFile(
-                    path, "w", compression=zipfile.ZIP_DEFLATED
-                ) as archive:
-                    archive.writestr(
-                        "backup.json", json.dumps(manifest, separators=(",", ":"))
+            target = sqlite3.connect(database)
+            target.row_factory = sqlite3.Row
+            try:
+                result = target.execute("PRAGMA integrity_check").fetchall()
+                if len(result) != 1 or result[0][0] != "ok":
+                    raise StorageError("数据库未通过完整性检查，未生成备份。")
+                schema_rows = target.execute(
+                    "SELECT version,checksum FROM schema_migrations ORDER BY version"
+                ).fetchall()
+                media_rows = target.execute(
+                    "SELECT hash,relative_path,byte_size FROM media_blobs ORDER BY hash"
+                ).fetchall()
+                configuration_rows = target.execute(
+                    "SELECT scope_key,revision,schema_version FROM settings ORDER BY scope_key"
+                ).fetchall()
+            finally:
+                target.close()
+            members = [("database.sqlite3", database)]
+            files: dict[str, dict[str, Any]] = {}
+            for row in media_rows:
+                raw_relative = str(row["relative_path"])
+                relative = PurePosixPath(raw_relative)
+                if (
+                    "\\" in raw_relative
+                    or ":" in raw_relative
+                    or relative.as_posix() != raw_relative
+                    or relative.is_absolute()
+                    or not relative.parts
+                    or any(part in {"", ".", ".."} for part in relative.parts)
+                ):
+                    raise StorageError("数据库里的图片路径无效，未生成备份。")
+                media_file = self.media_root.joinpath(*relative.parts)
+                if any(
+                    parent.is_symlink()
+                    for parent in (media_file, *media_file.parents)
+                    if parent == self.media_root or self.media_root in parent.parents
+                ):
+                    raise StorageError("图片目录含有符号链接，无法备份。")
+                if (
+                    not media_file.is_file()
+                    or media_file.stat().st_size != int(row["byte_size"])
+                    or backup_archive.hash_file(media_file) != row["hash"]
+                ):
+                    raise StorageError(
+                        f"图片 {row['hash'][:12]} 丢失或损坏，请重新上传后再备份。"
                     )
-                    for name, member in members:
-                        archive.write(member, name)
+                name = media_file.relative_to(self.data_root).as_posix()
+                members.append((name, media_file))
+                files[name] = {"bytes": int(row["byte_size"]), "sha256": row["hash"]}
+            database_schema = {
+                "version": max((int(row[0]) for row in schema_rows), default=0),
+                "migrations": [
+                    {"version": int(row[0]), "sha256": str(row[1])}
+                    for row in schema_rows
+                ],
+            }
+            manifest = {
+                "format": backup_archive.BACKUP_FORMAT,
+                "schema_version": 1,
+                "created_at": now,
+                "database_schema": database_schema,
+                "configuration_versions": [
+                    {
+                        "scope_key": str(row["scope_key"]),
+                        "revision": int(row["revision"]),
+                        "schema_version": int(row["schema_version"]),
+                    }
+                    for row in configuration_rows
+                ],
+                "configuration_revision": configuration_revision,
+                "files": files,
+            }
+            files["database.sqlite3"] = {
+                "bytes": database.stat().st_size,
+                "sha256": backup_archive.hash_file(database),
+            }
+            with zipfile.ZipFile(
+                path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                archive.writestr(
+                    "backup.json", json.dumps(manifest, separators=(",", ":"))
+                )
+                for name, member in members:
+                    # 图片本身已压缩，再压只费时间。
+                    stored = member is not database
+                    archive.write(member, name, zipfile.ZIP_STORED if stored else None)
         return path
 
     def _inspect_database(self, path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
