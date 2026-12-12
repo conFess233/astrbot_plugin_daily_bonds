@@ -13,6 +13,7 @@ from .catalog.core import CatalogService
 from .catalog.importer import CatalogImportService
 from .catalog.sync import CatalogSyncService
 from .config_admin import ConfigAdminService
+from .diagnostics import DiagnosticsService
 from .maintenance import MaintenanceService
 from .member_detail import MemberDetailService
 from .migration import MigrationService
@@ -63,6 +64,7 @@ class WebManager:
         self.config = ConfigAdminService(storage, lambda: self.llm)
         self.maintenance = MaintenanceService(storage, data_root)
         self.migration = MigrationService(storage)
+        self.diagnostics = DiagnosticsService(self)
         self.plans = PlanService(storage)
         self.pause = ServicePause()
         for kinds in (

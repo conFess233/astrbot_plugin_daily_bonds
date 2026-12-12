@@ -14,7 +14,12 @@ class DiagnosticsRoutes(Resource):
         return [
             ("diagnostics/overview", self.overview, "GET", "Plugin overview"),
             ("diagnostics/dashboard", self.dashboard, "GET", "Trends and rankings"),
+            ("diagnostics/report", self.report, "GET", "Check the runtime"),
         ]
+
+    @endpoint
+    async def report(self):
+        return await asyncio.to_thread(self.app.diagnostics.report, int(time.time()))
 
     @endpoint
     async def dashboard(self):

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -147,6 +148,8 @@ class CardService:
 
     def __init__(self, render_html: RenderHtml | None) -> None:
         self.render_html = render_html
+        # 最近一次渲染失败的（时间, 原因），供运行检查使用。
+        self.last_failure: tuple[int, str] | None = None
 
     @property
     def available(self) -> bool:
@@ -172,12 +175,16 @@ class CardService:
         options = dict(_RENDER_OPTIONS)
         if name in _VIEWPORT_WIDTHS:
             options["viewport_width"] = _VIEWPORT_WIDTHS[name]
-        path = await self.render_html(
-            _template(name), dict(data), return_url=False, options=options
-        )
-        result = Path(str(path))
-        if not result.is_file():
-            raise OSError("t2i 服务未返回图片文件")
+        try:
+            path = await self.render_html(
+                _template(name), dict(data), return_url=False, options=options
+            )
+            result = Path(str(path))
+            if not result.is_file():
+                raise OSError("t2i 服务未返回图片文件")
+        except Exception as exc:
+            self.last_failure = (int(time.time()), type(exc).__name__)
+            raise
         return result
 
     async def render(

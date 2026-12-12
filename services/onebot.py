@@ -60,6 +60,8 @@ class OneBotAdapter:
         self._bot_signatures: dict[tuple[str, str, str], frozenset[str]] = {}
         # 上次成功拉取的时间，限制失败时沿用旧名单的时长。
         self._fetched_at: dict[tuple[str, str, str], float] = {}
+        # 群 →（最近一次拉取失败的时间, 原因）；成功后清除，供运行检查使用。
+        self.member_failures: dict[tuple[str, str, str], tuple[int, str]] = {}
         self._refresh_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._group_names: dict[tuple[str, str, str], tuple[float, str]] = {}
 
@@ -152,6 +154,7 @@ class OneBotAdapter:
                     _save_members, self.storage, scope_id, members, now
                 )
             except Exception as exc:
+                self.member_failures[key] = (now, type(exc).__name__)
                 fetched_at = self._fetched_at.get(key)
                 monotonic_now = time.monotonic()
                 if (
@@ -194,6 +197,7 @@ class OneBotAdapter:
                 raise StorageError(
                     f"OneBot 成员列表暂时不可用：{type(exc).__name__}"
                 ) from exc
+            self.member_failures.pop(key, None)
             monotonic_now = time.monotonic()
             self._members[key] = (monotonic_now + max(0, ttl_seconds), members)
             self._fetched_at[key] = monotonic_now

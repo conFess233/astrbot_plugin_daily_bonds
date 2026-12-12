@@ -1,4 +1,4 @@
-// 系统维护：备份的校验与下载、恢复、导入旧数据库、导出角色包。
+// 系统维护：运行检查、备份的校验与下载、恢复、导入旧数据库、导出角色包。
 import { createLatest, download, get, post, STALE } from "../core/api.js";
 import { guard } from "../core/context.js";
 import { button, bytes, card, chip, field, groupName, h, loadFailed, loading, put, sectionHead, select, table, time, timeText } from "../core/dom.js";
@@ -7,6 +7,8 @@ import { confirmPlan, planRejected, planSummary, preparePlan, prepareUpload, run
 import { POOL_MODES } from "./character-editor.js";
 
 let rebuild;
+let openModule;
+let reportHost;
 let pauseHost;
 let backupHost;
 let exportHost;
@@ -15,6 +17,24 @@ let importPanel;
 
 async function saveFile(path, name) {
   try { await download(path, {}, name); } catch (error) { toast(error.message || "没有下载成功。", "bad"); }
+}
+
+// ── 运行检查 ──
+const STATES = { ok: ["正常", "ok"], warn: ["留意", "warn"], bad: ["异常", "bad"] };
+
+async function loadReport() {
+  if (!reportHost.childElementCount) put(reportHost, card("运行检查", null, loading()));
+  try {
+    const report = await get("diagnostics/report");
+    const versions = Object.entries(report.versions).map(([name, value]) => `${name} ${value}`).join(" · ");
+    const problems = report.checks.filter((item) => item.state !== "ok").length;
+    const text = [versions, ...report.checks.map((item) => `[${STATES[item.state][0]}] ${item.name}：${item.text}`)].join("\n");
+    const again = button("重新检查", () => busyButton(again, "检查中…", loadReport));
+    put(reportHost, card("运行检查", problems ? `${problems} 项需要留意` : "全部正常", [
+      h("ul", { class: "check-report" }, report.checks.map((item) => h("li", {}, chip(...STATES[item.state]), h("strong", {}, item.name), h("span", {}, item.text),
+        item.target && item.target.module !== "system" && button("去处理", () => openModule(item.target.module, item.target.params), { class: "link-btn" })))),
+      h("details", { class: "config-sub" }, h("summary", {}, "反馈问题时附上这段信息"), h("pre", { class: "query-result" }, text))], again));
+  } catch (error) { put(reportHost, loadFailed(error, loadReport)); }
 }
 
 // ── 维护模式 ──
@@ -50,7 +70,7 @@ async function createBackup() {
     if (!result) return;
     if (result.check.ok) toast(`备份已完成并通过校验，${bytes(result.bytes)}。`, "ok", { action: "下载", onAction: () => saveBackup(result.name) });
     else toast(`备份已生成，但不能恢复：${result.check.problem}`, "bad");
-    await loadBackups();
+    await Promise.all([loadBackups(), loadReport()]);
   } catch (error) { toast(`没有完成备份：${error.message}`, "bad"); }
 }
 const saveBackup = (name) => saveFile(`backups/files/${name}`, `daily-bonds-${name}`);
@@ -170,6 +190,7 @@ async function loadBackups() { renderBackups(await get("backups")); }
 
 async function load() {
   if (!backupHost.childElementCount) put(backupHost, loading());
+  loadReport();
   try {
     const [, pools] = await Promise.all([loadBackups(), get("catalog/pools")]);
     renderExport(pools);
@@ -178,13 +199,14 @@ async function load() {
 
 export default {
   async mount(host, context) {
-    ({ rebuild } = context);
+    ({ rebuild, openModule } = context);
+    reportHost = h("div");
     pauseHost = h("div", { class: "notice pause-notice", role: "status", hidden: true });
     backupHost = h("div");
     exportHost = h("div");
     restorePanel = replacePanel({ kind: "backup.restore", title: "从备份恢复", note: "上传下载到别处的备份；核对期间会暂停群内功能，替换前自动备份一次", accept: ".zip,application/zip", danger: "恢复并替换当前数据", next: "恢复备份", pauses: true });
     importPanel = replacePanel({ kind: "backup.import_database", title: "导入旧数据库", note: "导入升级前的 state.sqlite3；数据库里没有图片", accept: ".sqlite3,.db,application/vnd.sqlite3,application/octet-stream", danger: "导入并替换当前数据", next: "导入数据库" });
-    host.append(...sectionHead("系统维护"), h("div", { class: "stack" }, pauseHost, backupHost, restorePanel.host, importPanel.host, exportHost));
+    host.append(...sectionHead("系统维护"), h("div", { class: "stack" }, pauseHost, reportHost, backupHost, restorePanel.host, importPanel.host, exportHost));
     await load();
   },
   async show(params) { if (params?.backup) await createBackup(); },
