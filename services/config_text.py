@@ -57,6 +57,7 @@ _SECTION_OF_ROOT = {
     "llm": "ai",
     "llm_replies": "ai",
     "sentiment": "ai",
+    "llm_tool": "ai",
     "members": "system",
     "history": "system",
     "resources": "system",
@@ -292,6 +293,11 @@ def _statistics_texts() -> dict[str, FieldText]:
 
 
 def _ai_texts() -> dict[str, FieldText]:
+    allowed = When("llm_tool.enabled", "equals", True, "没有开放给聊天模型")
+
+    def tool(label: str, hint: str = "", *, advanced: bool = True) -> FieldText:
+        return _T(label, hint, advanced=advanced, when=(allowed,))
+
     on = When("sentiment.enabled", "equals", True, "好感度评估未开启")
 
     def sentiment(
@@ -362,6 +368,23 @@ def _ai_texts() -> dict[str, FieldText]:
             advanced=True,
         ),
         "llm_replies.max_chars": _T("文案字数上限", "超出视为失败并改发预设。", "字"),
+        "llm_tool.enabled": _T(
+            "允许聊天模型查询姻缘数据",
+            "用户直接问机器人“我今天老婆是谁”“本群 CP 榜”时，模型可以查询本插件的数据来回答。只能查询，不能抽取或修改；每次对话会多占约 300 个 token。",
+        ),
+        "llm_tool.others_intimacy": tool(
+            "允许查询别人之间的亲密度",
+            "关闭时只能查提问者自己和别人的亲密度。",
+            advanced=False,
+        ),
+        "llm_tool.actions.status": tool("查询：某人的关系与剩余次数"),
+        "llm_tool.actions.lookup": tool("查询：谁持有某个角色或群友"),
+        "llm_tool.actions.pair": tool("查询：两人的亲密度"),
+        "llm_tool.actions.ranking": tool("查询：本群排行"),
+        "llm_tool.actions.recent": tool("查询：最近发生的事"),
+        "llm_tool.actions.catalog": tool("查询：角色与角色池"),
+        "llm_tool.actions.collection": tool("查询：图鉴进度"),
+        "llm_tool.actions.rules": tool("查询：玩法规则"),
         "sentiment.enabled": _T(
             "AI 好感度评估",
             "开启后，本群聊天原文会发送给所选模型的提供方，用于判断谁在对谁说话及态度，并据此加减亲密度；原文只在内存中暂存，不写入磁盘；磁盘上只保留每次评估的加减分，可在“成员 → AI 评估”中按人查看和撤回。关闭本开关后立即停止收集并清空暂存，已有的分数不变。",

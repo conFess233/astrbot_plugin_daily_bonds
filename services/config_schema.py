@@ -222,6 +222,19 @@ def _sentiment_fields() -> Iterator[Field]:
         yield _int(at + name, default, low, high, scope="global")
 
 
+# 聊天模型查询工具的各类查询；工具参数与开关共用这份名单。
+TOOL_ACTIONS = (
+    "status",
+    "lookup",
+    "pair",
+    "ranking",
+    "recent",
+    "catalog",
+    "collection",
+    "rules",
+)
+
+
 def _resource_fields() -> Iterator[Field]:
     for name, default, low, high in (
         ("http_timeout_seconds", 15, 1, 120),
@@ -324,6 +337,10 @@ def _fields() -> Iterator[Field]:
     yield _bool("llm_replies.use_examples", False)
     yield _int("llm_replies.max_chars", 80, 10, 500)
     yield from _sentiment_fields()
+    yield _bool("llm_tool.enabled", True, scope="global")
+    yield _bool("llm_tool.others_intimacy", False)
+    for action in TOOL_ACTIONS:
+        yield _bool(f"llm_tool.actions.{action}", True)
     yield _int("history.retention_days", 30, 1, 3650, scope="global")
     yield from _resource_fields()
     yield Field(

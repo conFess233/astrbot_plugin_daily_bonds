@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -15,11 +17,13 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from PIL import Image as PILImage
 
 from .services.access import AccessService
+from .services.bonds_query import BondsQuery
 from .services.catalog.core import CatalogService
 from .services.command_replies import RuntimeReply
 from .services.command_runtime import CommandRuntime
 from .services.gameplay import GameplayService
 from .services.llm import LLMService
+from .services.llm_tool import DailyBondsTool
 from .services.message_chain import bypass_host_quote, reply_chain
 from .services.message_templates import IMAGE_TOKEN
 from .services.notifications import NotificationService
@@ -51,6 +55,13 @@ class DailyBondsPlugin(Star):
         self._llm: LLMService | None = None
         self._sentiment: SentimentService | None = None
         self._sentiment_task: asyncio.Task[None] | None = None
+        self._query: BondsQuery | None = None
+        # 宿主只接受在构造时注册的工具；总开关关闭时不注册，不占用对话上下文。
+        self._tool: DailyBondsTool | None = None
+        self._tool_silenced = False
+        if config.get("enabled", True):
+            self._tool = DailyBondsTool(query=lambda: self._query)
+            context.add_llm_tools(self._tool)
 
     async def initialize(self) -> None:
         """建立插件数据目录、验证数据库並确保全局默认配置。"""
@@ -96,10 +107,10 @@ class DailyBondsPlugin(Star):
                 llm=llm,
                 sentiment=sentiment,
             )
-            web_manager.runtime_reset = self._runtime.reset
+            web_manager.runtime_reset = self._after_restore
             web_manager.runtime = self._runtime
             web_manager.llm = llm
-            web_manager.config_saved = sentiment.revalidate
+            web_manager.config_saved = self._after_config_saved
             self._sentiment_task = asyncio.create_task(
                 self._sentiment_loop(sentiment, llm),
                 name="daily-bonds-sentiment",
@@ -113,11 +124,42 @@ class DailyBondsPlugin(Star):
                 self._download_catalog(catalog, resources),
                 name="daily-bonds-catalog-download",
             )
+            self._query = BondsQuery(storage)
+            self._apply_tool_switch(settings)
             logger.info("今日姻缘：数据存储和内置角色目录已就绪。")
         except Exception:
             await asyncio.to_thread(storage.close)
             logger.exception("今日姻缘：插件数据初始化失败。")
             raise
+
+    def _apply_tool_switch(self, settings: Mapping[str, Any]) -> None:
+        """按全局配置启停查询工具；管理员在宿主里手动停用的工具不会被重新启用。"""
+
+        if self._tool is None:
+            return
+        if not settings["llm_tool"]["enabled"]:
+            self._tool_silenced = self._tool_silenced or self._tool.active
+            self._tool.active = False
+        elif self._tool_silenced:
+            self._tool_silenced = False
+            self._tool.active = True
+
+    async def _after_config_saved(self, scope_id: int | None) -> None:
+        storage, sentiment = self._storage, self._sentiment
+        if storage is None:
+            return
+        settings, _ = await asyncio.to_thread(storage.get_settings)
+        self._apply_tool_switch(settings)
+        if sentiment is not None:
+            await sentiment.revalidate(scope_id)
+
+    def _after_restore(self) -> None:
+        """数据库整体替换后，缓存与查询工具开关都按新数据重新生效。"""
+
+        if self._runtime is not None:
+            self._runtime.reset()
+        if self._storage is not None:
+            self._apply_tool_switch(self._storage.get_settings()[0])
 
     @filter.event_message_type(EventMessageType.ALL)
     async def on_group_message(self, event: AstrMessageEvent):
@@ -179,6 +221,7 @@ class DailyBondsPlugin(Star):
 
         # 先断开消息处理与模型调用，旧实例在重载后不再被引用或接收新消息。
         self._runtime = None
+        self._query = None
         sentiment, self._sentiment = self._sentiment, None
         llm, self._llm = self._llm, None
         if sentiment is not None:

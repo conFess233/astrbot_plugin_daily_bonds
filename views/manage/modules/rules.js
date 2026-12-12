@@ -105,6 +105,7 @@ function aiCards(paths) {
     card("模型与人格", "AI 文案与好感度评估共用", fieldRows(group("llm."))),
     card("AI 文案", "在“回复”模块里逐条开启，生成失败时改发预设文案", [fieldRows(group("llm_replies.")),
       prompt && h("details", { class: "config-sub" }, h("summary", {}, "查看内置的文案提示词"), h("pre", { class: "query-result" }, prompt), button("填入后修改", () => setValue("llm_replies.system_prompt", prompt)))]),
+    card("聊天中查询", "用户直接向机器人提问时，由聊天模型查询后回答", fieldRows(group("llm_tool."))),
     card("AI 好感度评估", "由模型判断群聊里两人的态度，少量增减亲密度", fieldRows(group("sentiment."))),
   ].filter(Boolean);
 }
