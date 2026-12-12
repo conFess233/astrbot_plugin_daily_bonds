@@ -225,5 +225,5 @@ def identifier(value: Any, label: str) -> str:
 
 def text(value: Any, label: str, maximum: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum:
-        raise ValueError(f"{label}不能为空且最{maximum} 个字符")
+        raise ValueError(f"{label}不能为空且最多 {maximum} 个字符")
     return value.strip()
