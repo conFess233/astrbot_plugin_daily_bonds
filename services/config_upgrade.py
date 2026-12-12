@@ -367,12 +367,18 @@ def convert_quotes(
     """
 
     messages = value.get("messages")
-    entries = [
-        entry
-        for section in ("results", "errors")
-        for entry in (messages.get(section) or {}).values()
-        if isinstance(messages, dict) and isinstance(entry, dict) and "quote" in entry
-    ] if isinstance(messages, dict) else []
+    entries = (
+        [
+            entry
+            for section in ("results", "errors")
+            for entry in (messages.get(section) or {}).values()
+            if isinstance(messages, dict)
+            and isinstance(entry, dict)
+            and "quote" in entry
+        ]
+        if isinstance(messages, dict)
+        else []
+    )
     for entry in entries:
         if isinstance(entry["quote"], bool):
             entry["quote"] = "on" if entry["quote"] else "off"

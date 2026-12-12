@@ -205,7 +205,9 @@ class CommandRuntime:
                 now=now,
             )
         except StorageError:
-            logger.warning("今日姻缘：群 %s 成员列表不可用。", scope.group_id, exc_info=True)
+            logger.warning(
+                "今日姻缘：群 %s 成员列表不可用。", scope.group_id, exc_info=True
+            )
             return await self._members_unavailable(
                 event, raw_event.sender_id, command, syntax_error, config, bot_ids
             )

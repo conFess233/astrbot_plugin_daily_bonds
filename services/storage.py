@@ -592,7 +592,15 @@ class SQLiteStorage:
             migration_dir / "023_quote_default.sql",
         ]
         # 需要在 SQL 之后、同一事务内执行的 Python 数据迁移。
-        hooks = {14: _upgrade_settings_v2, 17: _upgrade_v17, 19: _upgrade_v19, 20: _upgrade_v20, 21: _upgrade_v20, 22: _upgrade_v22, 23: _upgrade_v23}
+        hooks = {
+            14: _upgrade_settings_v2,
+            17: _upgrade_v17,
+            19: _upgrade_v19,
+            20: _upgrade_v20,
+            21: _upgrade_v20,
+            22: _upgrade_v22,
+            23: _upgrade_v23,
+        }
         variants = [_checksum_variants(path) for path in migration_files]
         # 新库记录 LF 版本；校验时同时接受 CRLF 检出得到的旧记录。
         checksums = [lf for lf, _crlf in variants]
@@ -985,8 +993,14 @@ def _drop_invalid_merged_texts(value: dict[str, Any]) -> list[str]:
             return notes
         except ConfigurationError as exc:
             match = re.search(r"messages\.(results|errors)\.([a-z_]+)", str(exc))
-            entries = (value.get("messages") or {}).get(match.group(1)) if match else None
-            if not match or not isinstance(entries, dict) or match.group(2) not in entries:
+            entries = (
+                (value.get("messages") or {}).get(match.group(1)) if match else None
+            )
+            if (
+                not match
+                or not isinstance(entries, dict)
+                or match.group(2) not in entries
+            ):
                 raise
             entry = entries[match.group(2)]
             for field in ("text", "alternatives"):

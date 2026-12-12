@@ -28,7 +28,9 @@ MERGES: dict[str, list[tuple[str, dict[str, str]]]] = {
         ("errors.target_is_bot", {"reason": "ta 是机器人"}),
         (
             "errors.target_ineligible",
-            {"reason": "ta 暂时不能参与（可能被管理员排除、已退群，或插件还没记录到 ta）"},
+            {
+                "reason": "ta 暂时不能参与（可能被管理员排除、已退群，或插件还没记录到 ta）"
+            },
         ),
         ("results.steal_own_partner", {"reason": "ta 娶的就是你，不用抢"}),
         ("results.gift_to_subject", {"reason": "不能把 ta 送给 ta 本人"}),
@@ -91,7 +93,9 @@ MERGES: dict[str, list[tuple[str, dict[str, str]]]] = {
 }
 
 # 必须列出候选项的条目：合并来的文案没有 {candidates} 时补在末尾。
-_NEEDS_CANDIDATES = frozenset({"errors.relation_ambiguous", "errors.character_ambiguous"})
+_NEEDS_CANDIDATES = frozenset(
+    {"errors.relation_ambiguous", "errors.character_ambiguous"}
+)
 
 # 旧路径的其他说法：替换为变量时一并识别（例如“解除关系”也算离婚）。
 _SYNONYMS = {"离婚": ("解除关系",), "指定抽取": ("指定",)}
@@ -174,8 +178,7 @@ MESSAGE_ALIASES: dict[tuple[str, str], tuple[str, str, dict[str, str]]] = {
 # 结果码 RELATIONSHIP_LOCKED 在离婚中出现时（赠送由调用方改用 gift_locked）。
 MESSAGE_ALIASES[("results", "relationship_locked")] = ("results", "divorce_locked", {})
 REMOVED_PATHS = frozenset(
-    {source for sources in MERGES.values() for source, _ in sources}
-    - set(MERGES)
+    {source for sources in MERGES.values() for source, _ in sources} - set(MERGES)
     | set(SPLITS)
     | set(SYSTEM_MESSAGES)
 )
@@ -225,7 +228,9 @@ def _with_candidates(text: str) -> str:
     return text.rstrip().rstrip("：:。") + "：\n{candidates}"
 
 
-def _same_after_generalize(entries: list[tuple[dict[str, Any], dict[str, str]]]) -> bool:
+def _same_after_generalize(
+    entries: list[tuple[dict[str, Any], dict[str, str]]],
+) -> bool:
     texts = {
         tuple(
             _generalize(str(text), values)

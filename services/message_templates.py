@@ -305,8 +305,10 @@ def template_fields() -> dict[str, dict[str, Any]]:
                 "affection_value",
             }:
                 result[path]["descriptions"]["name"] = "查询或排行所属的用户名称"
-            elif "name" in allowed and section == "errors" and (
-                key.startswith(("admin_set_", "character_"))
+            elif (
+                "name" in allowed
+                and section == "errors"
+                and (key.startswith(("admin_set_", "character_")))
             ):
                 result[path]["descriptions"]["name"] = "指令中输入的角色名称或别名"
             elif "name" in allowed and key.startswith("capacity_full"):
@@ -327,7 +329,11 @@ def quote_enabled(config: Mapping[str, Any], choice: Any) -> bool:
     if choice == "off":
         return False
     render = config.get("render")
-    return bool(render.get("quote_default", False)) if isinstance(render, Mapping) else False
+    return (
+        bool(render.get("quote_default", False))
+        if isinstance(render, Mapping)
+        else False
+    )
 
 
 def render_message(

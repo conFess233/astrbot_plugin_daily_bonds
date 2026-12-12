@@ -257,9 +257,7 @@ def _parse_action(action: str, suffix: str, alias: str = "") -> ParsedCommand:
     if action == "query_affection":
         target, rest = _leading_at(suffix)
         if target is None or rest:
-            raise CommandSyntaxError(
-                f"“{alias}”只需要 @ 一个人，后面不用再写别的。"
-            )
+            raise CommandSyntaxError(f"“{alias}”只需要 @ 一个人，后面不用再写别的。")
         return ParsedCommand(action, target_user_id=target)
     if action in {
         "list_characters",

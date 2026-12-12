@@ -149,9 +149,7 @@ class ListingHandler:
         if personal:
             ids.add(values["actor_id"])
         group_id = (
-            values.get("group_id", "")
-            if key in {"rank_activity", "rank_force"}
-            else ""
+            values.get("group_id", "") if key in {"rank_activity", "rank_force"} else ""
         )
         avatars = await self.replies.avatars(
             list(ids), config, group_ids=[group_id] if group_id else ()
