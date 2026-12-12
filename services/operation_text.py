@@ -176,8 +176,10 @@ def _target_id(item: Mapping[str, Any], relation: Mapping[str, Any] | None) -> s
     spec = data.get("spec") or {}
     if spec.get("user_id") or spec.get("source_id"):
         return str(spec.get("user_id") or spec["source_id"])
-    if kind == "steal" and relation and relation["source_owner_id"]:
-        return str(relation["source_owner_id"])
+    if kind == "steal":
+        # 成功与失败都记录了原持有者；更早的记录只能从关系里找。
+        owner = data.get("old_owner_id") or (relation or {}).get("source_owner_id")
+        return str(owner or "")
     if kind == "relationship_end":
         return str((data.get("before") or {}).get("owner_id") or "")
     if kind == "member_reconcile":
