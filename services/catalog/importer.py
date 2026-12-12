@@ -125,7 +125,7 @@ class CatalogImportService:
             if not isinstance(pools_raw, list) or not isinstance(characters_raw, list):
                 raise InvalidInputError("清单必须包含 pools 与 characters 数组。")
             if len(pools_raw) + len(characters_raw) > max_entries:
-                raise ValueError("目录项目数超import_max_entries")
+                raise ValueError("文件数超过“角色包条目上限”。")
 
             pool_rows, pool_ids, pool_errors = package.validate_pools(pools_raw)
             duplicate_ids = package.duplicate_character_ids(characters_raw)
@@ -172,9 +172,7 @@ class CatalogImportService:
                             if archive is None or "source_url" in source_description:
                                 expanded_bytes += len(payload)
                             if expanded_bytes > max_expanded:
-                                raise ValueError(
-                                    "下载素材展开后超import_max_expanded_bytes"
-                                )
+                                raise ValueError("图片总大小超过“角色包解压上限”。")
                             digest = hashlib.sha256(payload).hexdigest()
                             declared_hash = image.get("sha256")
                             if declared_hash is not None and (

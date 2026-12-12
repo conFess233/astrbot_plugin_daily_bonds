@@ -26,7 +26,7 @@ def read_package(source: Path, max_bytes: int, max_entries: int, max_expanded: i
         infos = archive.infolist()
         if len(infos) > max_entries:
             archive.close()
-            raise ValueError("ZIP 条目数量超过 import_max_entries")
+            raise ValueError("压缩包文件数超过“角色包条目上限”。")
         by_name: dict[str, zipfile.ZipInfo] = {}
         folded: set[str] = set()
         expanded = 0
@@ -67,7 +67,7 @@ def read_package(source: Path, max_bytes: int, max_entries: int, max_expanded: i
         return manifest, by_name, archive
     raw = source.read_bytes()
     if len(raw) > max_bytes:
-        raise ValueError("JSON 包超import_max_bytes")
+        raise ValueError("JSON 文件超过“角色包大小上限”。")
     return parse_json(raw), {}, None
 
 
