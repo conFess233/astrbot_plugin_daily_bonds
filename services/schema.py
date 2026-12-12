@@ -8,11 +8,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from ..models.errors import StorageError
+from .config_schema import shared_defaults
+from .settings import merge_sparse, sparse_diff, validate_config
 
 BASELINE_VERSION = 23
 BASELINE_FILE = "000_baseline.sql"
@@ -114,8 +117,33 @@ LEGACY_CHAIN: tuple[tuple[str, str], ...] = (
     ),  # 023_quote_default.sql
 )
 
+
+def _sparse_global_settings(connection: sqlite3.Connection, _from_version: int) -> None:
+    """迁移 024：全局配置改为只存与默认不同的部分，修订号不变。"""
+
+    row = connection.execute(
+        "SELECT value_json FROM settings WHERE scope_key='global'"
+    ).fetchone()
+    if row is None:
+        return
+    full = merge_sparse(shared_defaults(), json.loads(row[0]))
+    validate_config(full)
+    connection.execute(
+        "UPDATE settings SET value_json=? WHERE scope_key='global'",
+        (
+            json.dumps(
+                sparse_diff(shared_defaults(), full),
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+        ),
+    )
+
+
 # 需要在 SQL 之后、同一事务内执行的 Python 数据迁移：{版本: 函数(连接, 原版本)}。
-HOOKS: Mapping[int, Callable[[sqlite3.Connection, int], None]] = {}
+HOOKS: Mapping[int, Callable[[sqlite3.Connection, int], None]] = {
+    24: _sparse_global_settings,
+}
 # 需要重建被引用的父表、必须在事务外关闭外键检查的迁移版本。
 REBUILDS: frozenset[int] = frozenset()
 

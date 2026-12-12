@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ...models.errors import StorageError
+from ..config_schema import shared_defaults
 from ..storage import SQLiteStorage
 from .core import _atomic_content_write, inspect_uploaded_image
 
@@ -514,9 +515,8 @@ class CatalogAdminService:
                     )
                     referenced_modes = [
                         mode
-                        for mode in _MODES
-                        if entity_id
-                        in value.get("modes", {}).get(mode, {}).get("pool_ids", [])
+                        for mode in sorted(_MODES)
+                        if entity_id in _stored_pools(value, setting["scope_key"], mode)
                     ]
                     if referenced_modes:
                         settings_references.append(
@@ -667,10 +667,10 @@ class CatalogAdminService:
         ).fetchall():
             value = json.loads(row["value_json"])
             changed = False
-            for mode in _MODES:
-                pools = value.get("modes", {}).get(mode, {}).get("pool_ids")
-                if isinstance(pools, list) and pool_id in pools:
-                    value["modes"][mode]["pool_ids"] = [
+            for mode in sorted(_MODES):
+                pools = _stored_pools(value, row["scope_key"], mode)
+                if pool_id in pools:
+                    value.setdefault("modes", {}).setdefault(mode, {})["pool_ids"] = [
                         item for item in pools if item != pool_id
                     ]
                     changed = True
@@ -887,3 +887,12 @@ class CatalogAdminService:
         if unique and len(result) != len(set(result)):
             raise ValueError(f"{label}不能重复。")
         return result
+
+
+def _stored_pools(value: Mapping[str, Any], scope_key: str, mode: str) -> list[str]:
+    """设置里实际生效的卡池：全局配置只存改动，没写的沿用默认；群覆盖没写表示继承。"""
+
+    pools = value.get("modes", {}).get(mode, {}).get("pool_ids")
+    if pools is None and scope_key == "global":
+        pools = shared_defaults()["modes"][mode]["pool_ids"]
+    return list(pools) if isinstance(pools, list) else []

@@ -16,12 +16,13 @@ from zoneinfo import ZoneInfo
 
 from ..models.errors import ConfigurationError, StorageError
 from ..models.scope import Scope
-from .config_schema import check_scope_override
+from .config_schema import check_scope_override, shared_defaults
 from .schema import Migrator
 from .settings import (
     default_config,
     effective_config,
     merge_sparse,
+    sparse_diff,
     validate_config,
 )
 
@@ -267,8 +268,10 @@ class SQLiteStorage:
                     f"配置版本冲突：期望 {expected_revision}，当前 {current_revision}。"
                 )
             if scope_id is None:
-                validate_config(value)
-                saved = dict(value)
+                # 全局配置只存与默认不同的部分：没改过的项随新版本默认值更新。
+                full = merge_sparse(shared_defaults(), value)
+                validate_config(full)
+                saved = sparse_diff(shared_defaults(), full)
             else:
                 try:
                     check_scope_override(value)

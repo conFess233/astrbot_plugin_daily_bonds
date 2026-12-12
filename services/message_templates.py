@@ -267,10 +267,7 @@ class MessageText(str):
 @lru_cache(maxsize=1)
 def _default_messages() -> dict[str, Any]:
     path = (
-        Path(__file__).resolve().parents[1]
-        / "resources"
-        / "defaults"
-        / "messages.json"
+        Path(__file__).resolve().parents[1] / "resources" / "defaults" / "messages.json"
     )
     return json.loads(path.read_text(encoding="utf-8"))
 
