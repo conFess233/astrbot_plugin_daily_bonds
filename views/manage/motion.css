@@ -10,7 +10,7 @@
 }
 
 /* ── 通用反馈 ───────────────────────────── */
-.btn, .icon-btn, .island button, .fab, .anchors button, .segmented button, .catalog-item, .template-item, .thumb, .scope-item .btn, .character-card, .pool-chip {
+.btn, .icon-btn, .island button, .fab, .anchors button, .segmented button, .template-item, .thumb, .character-card, .pool-chip {
   transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast),
     box-shadow var(--t), transform var(--t-fast) var(--ease-io);
 }
@@ -32,27 +32,22 @@
   transition: transform var(--t-slow) var(--ease), width var(--t-slow) var(--ease); pointer-events: none; }
 .island button { position: relative; z-index: 1; }
 .island button[aria-current="page"] { background: transparent; transition: color var(--t-slow) var(--ease); }
-.island .badge.pop { animation: pop var(--t) var(--ease); }
 @keyframes pop { from { transform: scale(.6); } }
 
 /* ── 模块与内容切换 ─────────────────────── */
-.panel:not([hidden]), .config-sections > [data-config-view]:not([hidden]), .config-group:not([hidden]) { animation: rise var(--t) var(--ease) both; }
+.panel:not([hidden]), .config-sections > [data-config-view]:not([hidden]) { animation: rise var(--t) var(--ease) both; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
-.side-swap { animation: swap var(--t) var(--ease); }
 @keyframes swap { from { opacity: 0; transform: translateX(6px); } }
 
 /* ── 统计卡、列表 ──────────────────────── */
-.seg i { transition: background-color var(--t) var(--ease-io); transition-delay: calc(var(--k, 0) * 18ms); }
 .data-table tbody tr { transition: background-color var(--t-fast); }
 .data-table tbody tr:hover td { background: var(--surface-soft); }
 .row-in { animation: rise-row 220ms var(--ease) both; animation-delay: calc(var(--k, 0) * 30ms); }
 @keyframes rise-row { from { opacity: 0; transform: translateY(6px); } }
-.leaving { opacity: 0; transition: opacity var(--t); }
 
 /* ── 右侧卡片：普通 / 加宽 / 全屏 ────────── */
 .layout { grid-template-columns: minmax(0, 1fr) var(--sw); transition: --sw var(--t-slow) var(--ease); }
 .layout.wide { --sw: 58%; }
-.layout.wide .col-opt { display: none; }
 .side-head { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; }
 .side-head h3 { flex: 1; min-width: 0; margin: 0; font-size: 17px; overflow-wrap: anywhere; }
 .side-head .icon-btn { width: 32px; height: 32px; border-radius: 9px; }
@@ -120,8 +115,6 @@
 .err, [aria-invalid="true"].err { border-color: var(--danger) !important; animation: nudge 260ms var(--ease-io); }
 @keyframes nudge { 25% { transform: translateX(-3px); } 75% { transform: translateX(3px); } }
 .diff li { animation: rise var(--t) var(--ease) both; }
-.diff li.settled { animation: none; }
-.config-field.cond-hidden { display: none; }
 
 /* ── 通知 ───────────────────────────────── */
 .toasts { position: fixed; right: 28px; bottom: 94px; z-index: 960; display: grid; gap: 8px; justify-items: end; width: min(400px, calc(100vw - 32px)); max-height: min(50vh, 420px); overflow-y: auto; margin: 0; padding: 0; border: 0; background: transparent; inset: auto 28px 94px auto; }
@@ -150,7 +143,6 @@
 
 @media (max-width: 1100px) {
   .layout, .layout.wide { grid-template-columns: minmax(0, 1fr); }
-  .layout.wide .col-opt { display: revert; }
   .side-head [data-side-expand] { display: none; }
   .sheet .body { grid-template-columns: minmax(0, 1fr); }
 }

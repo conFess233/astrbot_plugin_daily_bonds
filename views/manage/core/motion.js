@@ -124,23 +124,6 @@ export function flash(element) {
   window.setTimeout(() => element.classList.remove("flash"), 320);
 }
 
-/** 输入错误：边框变危险色并轻晃一次。 */
-export function nudge(element) {
-  if (!element) return;
-  element.classList.remove("err");
-  void element.offsetWidth;
-  element.classList.add("err");
-  element.addEventListener("input", () => element.classList.remove("err"), { once: true });
-}
-
-/** 列表行依次淡入。 */
-export function staggerRows(rows) {
-  [...rows].slice(0, 30).forEach((row, index) => {
-    row.style.setProperty("--k", index);
-    row.classList.add("row-in");
-  });
-}
-
 /** 悬浮岛滑动指示块：返回在选中项或布局变化时调用的定位函数。 */
 export function islandPill(nav) {
   const pill = document.createElement("span");

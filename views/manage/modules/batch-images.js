@@ -1,12 +1,83 @@
 // 批量导入角色图：上传后按目标角色分组核对，一次导入全部可导入的图片。
 // 后端负责按文件名与文件夹名匹配；这里只把结果按角色归组，并提供改角色、新建、排除与导入。
-import { confirmAction } from "./confirm-dialog.js";
-import { applyIcons, icon } from "./icons.js";
-import { bindDropZone, runLimited } from "./upload-images.js";
+import { get, post, upload as send } from "../core/api.js";
+import { invalidateConfig } from "../core/config.js";
+import { draft } from "../core/context.js";
+import { applyIcons, icon } from "../core/icons.js";
+import { toast } from "../core/motion.js";
+import { commitPlan, confirmAction, planRejected, preparePlan } from "../core/plans.js";
+import { bindDropZone, initUploadCompression, runLimited } from "../core/upload-images.js";
 
 const THUMBS_PER_GROUP = 18;
 
-export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commitPlan, planRejected, showNotice, onImported, onDefaultsSaved }) {
+// 对话框在首次打开时插入页面。
+const MARKUP = `<dialog id="batch-images-dialog" class="batch-dialog" aria-labelledby="batch-images-title">
+  <header class="section-head">
+    <div>
+      <h2 id="batch-images-title">批量导入角色图</h2>
+      <p class="muted">按文件名和所在文件夹名自动匹配角色，核对后一次导入；未完成的批次保留 24 小时。</p>
+    </div>
+    <button id="batch-images-close" class="btn btn-ghost" type="button">关闭</button>
+  </header>
+  <fieldset id="batch-images-controls" class="control-group">
+    <label id="batch-drop-zone" class="drop-zone" tabindex="0">
+      <span class="drop-icon" data-i="upload" aria-hidden="true"></span>
+      <span><strong>拖入图片或文件夹，或点击选择图片</strong><small>文件名或文件夹名写角色名即可，如“长离/01.png”“椿_立绘.webp”；GIF、AVIF 等格式自动转为 WebP。</small></span>
+      <input id="batch-images-files" type="file" multiple accept="image/*" hidden />
+    </label>
+    <div class="batch-toolbar">
+      <button id="batch-pick-folder" class="btn btn-ghost btn-sm" type="button" data-i="folder">选择文件夹</button>
+      <input id="batch-images-folders" type="file" webkitdirectory multiple hidden />
+      <span id="batch-resume-wrap" class="batch-resume" hidden>
+        <select id="batch-resume-job" aria-label="未完成的批次"></select>
+        <button id="batch-resume" class="btn btn-ghost btn-sm" type="button">继续该批次</button>
+      </span>
+      <button id="batch-new" class="btn btn-ghost btn-sm" type="button" hidden>开始新批次</button>
+    </div>
+    <details class="upload-settings">
+      <summary>匹配设置</summary>
+      <div class="form-grid">
+        <label class="field"><span>女性角色关键词（逗号分隔）</span><input id="batch-female-keywords" maxlength="5000" /></label>
+        <label class="field"><span>男性角色关键词（逗号分隔）</span><input id="batch-male-keywords" maxlength="5000" /></label>
+        <label class="field"><span>新女性角色默认加入</span><select id="batch-female-pool"></select></label>
+        <label class="field"><span>新男性角色默认加入</span><select id="batch-male-pool"></select></label>
+      </div>
+      <p class="hint">关键词用于判断新角色的性别，例如文件夹名“新角色 女”。已有角色沿用原档案，只追加图片。</p>
+      <div class="actions">
+        <button id="batch-settings-apply" class="btn btn-ghost btn-sm" type="button">按当前设置重新匹配</button>
+        <button id="batch-defaults-save" class="btn btn-ghost btn-sm" type="button">保存为默认</button>
+      </div>
+    </details>
+    <details class="upload-settings">
+      <summary>上传压缩设置</summary>
+      <div class="form-grid">
+        <label class="field"><span>上传目标大小（MiB）</span><input data-upload-setting="target" type="number" min="0.000001" max="12" step="any" value="6" /></label>
+        <label class="field"><span>压缩质量（%）</span><input data-upload-setting="quality" type="number" min="0" max="100" step="any" value="80" /></label>
+      </div>
+      <p class="hint">超过目标大小时先在浏览器里压缩，原文件不改动；角色编辑与批量导入共用。</p>
+    </details>
+    <progress id="batch-upload-progress" max="1" value="0" aria-label="批量图片上传进度" hidden></progress>
+    <p id="batch-status" class="hint" role="status" aria-live="polite"></p>
+    <section id="batch-review" class="batch-review" hidden>
+      <div class="batch-review-head">
+        <div id="batch-summary" class="batch-summary"></div>
+        <div id="batch-filter" class="segmented" role="group" aria-label="显示哪些图片">
+          <button type="button" data-filter="todo" aria-pressed="true">待导入</button>
+          <button type="button" data-filter="attention" aria-pressed="false">需要处理</button>
+          <button type="button" data-filter="done" aria-pressed="false">已导入或已排除</button>
+        </div>
+      </div>
+      <div id="batch-groups" class="batch-groups"></div>
+    </section>
+  </fieldset>
+  <footer class="batch-footer">
+    <p id="batch-footer-text" class="muted"></p>
+    <button id="batch-import" class="btn btn-primary" type="button" disabled>导入</button>
+  </footer>
+</dialog>`;
+
+export function createBatchImages({ onImported }) {
+  document.body.insertAdjacentHTML("beforeend", MARKUP);
   const $ = (id) => document.getElementById(id);
   const dialog = $("batch-images-dialog");
   let options = null;
@@ -48,7 +119,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
     $("batch-images-controls").disabled = true;
     $("batch-import").disabled = true;
     try { await work(); }
-    catch (failure) { showNotice(failure.message || "操作失败，已上传的图片仍保留在批次中。", "error"); }
+    catch (failure) { toast(failure.message || "操作失败，已上传的图片仍保留在批次中。", "bad"); }
     finally {
       busy = false;
       $("batch-images-controls").disabled = false;
@@ -79,7 +150,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
   async function patch(rows, fields) {
     if (!rows.length) return;
     const items = rows.map((row) => ({ row_id: row.row_id, ...(typeof fields === "function" ? fields(row) : fields) }));
-    job = (await apiPost(`catalog/batches/${job.job_id}`, { items })).data;
+    job = await post(`catalog/batches/${job.job_id}`, { items });
     for (const row of rows) selected.delete(row.row_id);
   }
 
@@ -254,7 +325,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
         previewQueue = previewQueue.then(async () => {
           if (!face.isConnected) return;
           try {
-            if (!thumbnails.has(key)) thumbnails.set(key, (await apiGet(`catalog/batches/${job.job_id}/images/${row.row_id}`)).data.src);
+            if (!thumbnails.has(key)) thumbnails.set(key, (await get(`catalog/batches/${job.job_id}/images/${row.row_id}`)).src);
             image.src = thumbnails.get(key);
           } catch { face.append(node("span", "无法预览", "thumb-fallback")); }
           finally { face.classList.remove("loading"); }
@@ -284,7 +355,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
       const current = ++sequence;
       results.replaceChildren(node("span", "正在搜索…", "muted"));
       try {
-        const value = (await apiGet("catalog/characters", { q: search.value.trim(), limit: 24 })).data;
+        const value = await get("catalog/characters", { q: search.value.trim(), limit: 24 });
         if (current !== sequence) return;
         results.replaceChildren();
         if (!value.items.length) results.append(node("span", "没有找到，可在下方新建。", "muted"));
@@ -339,7 +410,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
     if (!first.pool_ids?.length || !first.name?.trim()) {
       openPicker = group.key;
       render();
-      showNotice("请为新角色填写名称并选择角色池。", "error");
+      toast("请为新角色填写名称并选择角色池。", "bad");
       return;
     }
     task(() => patch(group.rows, { manual_approved: true }));
@@ -351,7 +422,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
       if (!options) await loadOptions();
       const limit = options.limits.import_max_entries;
       if (entries.length + (job?.items.length || 0) > limit) throw new Error(`一批最多 ${limit} 张图片，请分批选择。`);
-      if (!job) job = (await apiPost("catalog/batches", { settings: settings() })).data;
+      if (!job) job = await post("catalog/batches", { settings: settings() });
       const progress = $("batch-upload-progress");
       progress.hidden = false;
       progress.max = entries.length;
@@ -360,30 +431,30 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
       try {
         const results = await runLimited(entries, 3, async ({ file, path }) => {
           let value;
-          try { value = await apiUpload(`catalog/batches/${job.job_id}/images`, file); }
+          try { value = await send(`catalog/batches/${job.job_id}/images`, file); }
           catch (failure) {
-            value = await apiPost(`catalog/batches/${job.job_id}/failures`, { filename: file.name, relative_path: path, error: failure.message || "上传失败" });
+            value = await post(`catalog/batches/${job.job_id}/failures`, { filename: file.name, relative_path: path, error: failure.message || "上传失败" });
           }
           done += 1;
           progress.value = done;
           $("batch-status").textContent = `正在上传 ${done}/${entries.length}`;
-          return { item: value.data.item, path };
+          return { item: value.item, path };
         });
         // 文件夹路径在上传后补交，后端据此按文件夹名重新匹配。
         const paths = results.filter((result) => result.ok && result.value.item && result.value.path && !result.value.item.upload_error)
           .map((result) => ({ row_id: result.value.item.row_id, relative_path: result.value.path }));
-        if (paths.length) await apiPost(`catalog/batches/${job.job_id}`, { items: paths });
-        job = (await apiGet(`catalog/batches/${job.job_id}`)).data;
+        if (paths.length) await post(`catalog/batches/${job.job_id}`, { items: paths });
+        job = await get(`catalog/batches/${job.job_id}`);
         filter = "todo";
         const failed = results.filter((result) => !result.ok || result.value.item?.upload_error).length;
-        showNotice(`已上传 ${entries.length - failed} 张${failed ? `，${failed} 张失败` : ""}，请核对匹配结果。`, failed ? "error" : "success");
+        toast(`已上传 ${entries.length - failed} 张${failed ? `，${failed} 张失败` : ""}，请核对匹配结果。`, failed ? "bad" : "ok");
       } finally { progress.hidden = true; }
     });
   }
 
   async function commit() {
     await task(async () => {
-      job = (await apiGet(`catalog/batches/${job.job_id}`)).data;
+      job = await get(`catalog/batches/${job.job_id}`);
       const { readyRows, targets, created } = summary();
       if (!readyRows.length) throw new Error("没有可导入的图片。");
       const existing = targets.size - created.size;
@@ -400,16 +471,16 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
         result = await commitPlan(commitRequest.plan);
       } catch (failure) {
         if (planRejected(failure)) commitRequest = null;
-        try { job = (await apiGet(`catalog/batches/${job.job_id}`)).data; } catch { /* 保留当前视图，等待重试 */ }
+        try { job = await get(`catalog/batches/${job.job_id}`); } catch { /* 保留当前视图，等待重试 */ }
         throw failure;
       }
       job = result.job;
       commitRequest = null;
       const images = result.imported.reduce((total, item) => total + item.images, 0);
       const failures = result.failed.map((item) => `${item.id}：${item.error}`);
-      showNotice(
+      toast(
         `已导入 ${result.imported.length} 个角色、新增 ${images} 张图片${result.skipped_duplicates ? `，${result.skipped_duplicates} 张重复图片已跳过` : ""}${failures.length ? `；${failures.length} 个角色失败：${failures.join("；")}` : ""}`,
-        failures.length ? "error" : "success",
+        failures.length ? "bad" : "ok",
       );
       filter = job.items.some(attention) ? "attention" : "todo";
       await onImported();
@@ -417,7 +488,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
   }
 
   async function loadOptions() {
-    options = (await apiGet("catalog/batches")).data;
+    options = await get("catalog/batches");
     setSettings(job?.settings || options.settings);
     const jobs = $("batch-resume-job");
     jobs.replaceChildren(...options.jobs.map((item) => new Option(`${new Date(item.created_at * 1000).toLocaleString()} · ${item.items?.length ?? item.count ?? 0} 张`, item.job_id)));
@@ -430,7 +501,6 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
   }
 
   // ---- 事件 ----
-  $("batch-images-open").addEventListener("click", open);
   $("batch-images-close").addEventListener("click", () => { if (!busy) dialog.close(); });
   dialog.addEventListener("cancel", (event) => { if (busy || openPicker) { event.preventDefault(); if (openPicker) { openPicker = null; render(); } } });
   bindDropZone($("batch-drop-zone"), {
@@ -452,28 +522,31 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commi
   $("batch-resume").addEventListener("click", () => task(async () => {
     const id = $("batch-resume-job").value;
     if (!id) throw new Error("请先选择批次。");
-    job = (await apiGet(`catalog/batches/${id}`)).data;
+    job = await get(`catalog/batches/${id}`);
     setSettings(job.settings);
     filter = "todo";
   }));
   for (const id of ["batch-male-keywords", "batch-female-keywords", "batch-male-pool", "batch-female-pool"]) $(id).addEventListener("input", () => { defaultsRequest = null; });
   $("batch-settings-apply").addEventListener("click", () => task(async () => {
     if (!job) { $("batch-status").textContent = "设置会用于下一批上传。"; return; }
-    job = (await apiPost(`catalog/batches/${job.job_id}`, { settings: settings() })).data;
-    showNotice("已按新设置重新匹配；手动改过的图片保持不变。", "success");
+    job = await post(`catalog/batches/${job.job_id}`, { settings: settings() });
+    toast("已按新设置重新匹配；手动改过的图片保持不变。", "ok");
   }));
   $("batch-defaults-save").addEventListener("click", () => task(async () => {
     try {
       defaultsRequest ??= await preparePlan("config.batch_defaults", { settings: settings(), expected_revision: options.revision });
       await commitPlan(defaultsRequest);
     } catch (failure) {
-      if (planRejected(failure)) { defaultsRequest = null; options = (await apiGet("catalog/batches")).data; }
+      if (planRejected(failure)) { defaultsRequest = null; options = await get("catalog/batches"); }
       throw failure;
     }
     defaultsRequest = null;
-    options = (await apiGet("catalog/batches")).data;
-    await onDefaultsSaved();
-    showNotice("已保存为默认匹配设置。", "success");
+    options = await get("catalog/batches");
+    if (!draft("config").count()) invalidateConfig();
+    toast("已保存为默认匹配设置。", "ok");
   }));
+  applyIcons(dialog);
+  initUploadCompression();
   render();
+  return { open };
 }
