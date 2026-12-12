@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from .admin_corrections import AdminCorrectionService
 from .admin_queries import AdminQueryService
 from .catalog.admin import CatalogAdminService
 from .catalog.batch_images import BatchImagesService
+from .catalog.core import CatalogService
 from .catalog.importer import CatalogImportService
 from .catalog.sync import CatalogSyncService
 from .config_admin import ConfigAdminService
@@ -26,6 +28,7 @@ from .web.members import MemberRoutes, ScopeRoutes
 from .web.plans import PlanRoutes
 
 PLUGIN_NAME = "astrbot_plugin_daily_bonds"
+_DEFAULTS = Path(__file__).resolve().parents[1] / "resources" / "defaults"
 _RESOURCES = (
     ScopeRoutes,
     MemberRoutes,
@@ -66,6 +69,7 @@ class WebManager:
             self.batch_images.plan_kinds(),
             CatalogImportService(storage, data_root).plan_kinds(),
             CatalogSyncService(storage).plan_kinds(),
+            CatalogService(storage, _DEFAULTS, data_root / "media").plan_kinds(),
             self.config.plan_kinds(
                 self.batch_images.validate_defaults, self._after_config
             ),

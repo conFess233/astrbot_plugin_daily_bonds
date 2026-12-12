@@ -49,6 +49,7 @@ const batchBar = h("div", { class: "batch-bar", hidden: true });
 const grid = h("div", { class: "character-grid" });
 const foot = h("div");
 const summary = h("p", { class: "hint" });
+const refill = button("补下内置角色的图片", fetchImages, { class: "link-btn", hidden: true });
 const poolsHost = h("div");
 const panels = {};
 let editor;
@@ -105,8 +106,18 @@ function renderList() {
     grid.append(h("p", { class: "muted character-empty" }, filtered ? "没有符合条件的角色。" : "还没有角色。可以新建、批量导入图片，或在“导入与同步”里获取。"));
   }
   summary.textContent = [`${stats.total} 个角色`, stats.missing_images && `${stats.missing_images} 个缺少图片`, stats.disabled && `${stats.disabled} 个已停用`].filter(Boolean).join(" · ");
+  refill.hidden = !stats.missing_images;
   put(foot, pager(state.page, (offset) => { state.offset = offset; loadCharacters(); }));
   renderBatch();
+}
+
+async function fetchImages() {
+  try {
+    const result = await busyButton(refill, "下载中…", () => runPlan("catalog.fetch_images", {}, { confirmLabel: "开始下载" }));
+    if (!result) return;
+    toast(`已补下 ${result.downloaded} 张图片${result.failed ? `，${result.failed} 张没有成功，可稍后重试` : ""}。`, result.failed ? "bad" : "ok");
+    await Promise.all([loadAll(), editor.reload()]);
+  } catch (error) { toast(error.message, "bad"); }
 }
 
 function characterCard(item) {
@@ -243,7 +254,7 @@ export default {
     batchToggle = button("批量操作", () => { state.batch = !state.batch; state.selected.clear(); renderList(); });
     const genders = segmented([["", "全部"], ["female", "女"], ["male", "男"]], "", (value) => setFilter({ gender: value }), "按性别筛选");
     layout.append(h("div", { class: "main" }, h("section", { class: "card card-pad" },
-      h("div", { class: "catalog-filters" }, search, genders, statusSelect, batchToggle), chips, overview, batchBar, summary, grid, foot)),
+      h("div", { class: "catalog-filters" }, search, genders, statusSelect, batchToggle), chips, overview, batchBar, h("div", { class: "actions split" }, summary, refill), grid, foot)),
     h("aside", { class: "side" }, editor.host));
     Object.assign(panels, { characters: layout, pools: poolsHost, import: h("div", { class: "main" }, importPanel.host, syncPanel.host) });
     host.append(...sectionHead("角色管理", button("批量导入图片", openBatch, { icon: "image" }),

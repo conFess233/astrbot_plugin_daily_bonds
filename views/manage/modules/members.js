@@ -1,7 +1,7 @@
 // 成员管理：按名称或 QQ 找人，右侧核对状态并就地纠错；关系、亲密度等清单与操作历史。
 import { createLatest, get, STALE } from "../core/api.js";
 import { needScope, scope, scopeId, scopePicker } from "../core/context.js";
-import { button, chip, debounce, field, h, loadFailed, loading, pager, person, put, sectionHead, select, table, time } from "../core/dom.js";
+import { button, chip, debounce, field, h, loadFailed, loading, pager, person, put, sectionHead, select, table, time, timeText } from "../core/dom.js";
 import { busyButton, toast } from "../core/motion.js";
 import { planSummary, runPlan } from "../core/plans.js";
 
@@ -61,7 +61,16 @@ function adjustments(item) {
   if (!item.adjustments.length) return item.status === "VOID" ? "模型超时、限流或输出无法解析，没有改动" : "没有改动";
   return h("ul", { class: "adjustments" }, item.adjustments.map((row) => h("li", {},
     h("button", { class: "link-btn", onclick: () => openMember(row.source_id) }, row.source_name), " → ", h("button", { class: "link-btn", onclick: () => openMember(row.target_id) }, row.target_name),
-    h("strong", { class: row.delta < 0 ? "minus" : "plus" }, row.delta > 0 ? ` +${row.delta}` : ` ${row.delta}`))));
+    h("strong", { class: row.delta < 0 ? "minus" : "plus" }, row.delta > 0 ? ` +${row.delta}` : ` ${row.delta}`), " ",
+    button("撤回", () => undoAdjustment(item, row), { class: "link-btn", title: "按这次的变化反向修改亲密度" }))));
+}
+
+/** 从一次评估直接纠错：打开发起方，按当前分数预填撤回后的值与理由。 */
+async function undoAdjustment(item, row) {
+  await openMember(row.source_id);
+  if (member?.user_id !== row.source_id) return;
+  const current = member.intimacy.find((edge) => edge.user_id === row.target_id) || { user_id: row.target_id, name: row.target_name, given: 0, got: 0 };
+  intimacyForm(current, true, { score: Math.max(0, current.given - row.delta), reason: `撤回 ${timeText(item.created_at)} 的 AI 评估（${row.delta > 0 ? "+" : ""}${row.delta}）` });
 }
 
 const dayStart = (date, next = false) => { const [y, m, d] = date.split("-").map(Number); return Math.floor(new Date(y, m - 1, d + (next ? 1 : 0)).getTime() / 1000) - (next ? 1 : 0); };
@@ -125,7 +134,7 @@ function renderMember() {
   const { today } = member;
   put(side, h("div", { class: "card side-card" },
     h("div", { class: "member-head" }, h("h3", {}, person(member.name, member.user_id)), button("关闭", emptySide, { class: "link-btn" })),
-    h("p", { class: "chips" }, chip(...MEMBERSHIP[member.membership]), member.bot && chip("机器人")),
+    h("p", { class: "chips" }, chip(...MEMBERSHIP[member.membership]), member.bot && chip("机器人"), member.closed_options.map((label) => chip(`本人关闭：${label}`))),
     today ? h("p", { class: "hint" }, `次数将于${today.reset_at} 重置 · 待确认赠送：发出 ${today.invites_sent}，收到 ${today.invites_received}`) : h("p", { class: "hint" }, "这个群还没有当前周期。"),
     today?.modes.map(modeBlock),
     detailsBlock("亲密度", member.intimacy.length, intimacyBlock(), true),
@@ -158,6 +167,7 @@ function modeBlock(item) {
   const counts = quota.filter(([key, note]) => note || item.used[key]);
   return h("section", { class: "status-mode" },
     h("h4", {}, `${name} ${item.enabled ? `${item.held}/${item.capacity}` : "· 玩法已关闭"}`),
+    item.enabled && item.draw_block && h("p", { class: "hint" }, `现在不能抽：${item.draw_block}`),
     item.relationships.length ? h("ul", { class: "relation-list" }, item.relationships.map((relation) => h("li", {},
       h("span", {}, h("strong", {}, relation.name), h("small", {}, [SOURCES[relation.source] || relation.source, relation.source_owner_id && `来自 ${relation.source_owner_name}`, relation.protected && "受保护", relation.streak >= 2 && `连续 ${relation.streak} 天`, relation.mutual && "双向奔赴"].filter(Boolean).join(" · "))),
       button("解除", () => correct("relationship_end", `解除 ${member.name} 与 ${relation.name} 的关系`, { relationship_id: relation.id }), { class: "link-btn" })))) : item.enabled && h("p", { class: "muted" }, "还没有关系"),
@@ -175,17 +185,17 @@ function intimacyBlock() {
   ], member.intimacy.slice(0, 30)), member.intimacy.length > 30 && h("p", { class: "hint" }, "只显示分数最高的 30 人。"), add);
 }
 
-function intimacyForm(item, outgoing = true) {
+function intimacyForm(item, outgoing = true, preset = null) {
   const other = h("input", { inputMode: "numeric", value: item?.user_id || "", readOnly: Boolean(item) });
   const way = select([["out", `${member.name} → 对方`], ["in", `对方 → ${member.name}`]], outgoing ? "out" : "in");
-  const score = h("input", { type: "number", min: 0, step: 1, value: item ? String(outgoing ? item.given : item.got) : "" });
+  const score = h("input", { type: "number", min: 0, step: 1, value: preset ? String(preset.score) : item ? String(outgoing ? item.given : item.got) : "" });
   if (item) way.addEventListener("change", () => { score.value = String(way.value === "out" ? item.given : item.got); });
   correct("intimacy_set", `修改亲密度`, () => {
     if (!/^\d+$/.test(other.value.trim())) throw new Error("请填写对方的 QQ 号。");
     if (!/^\d+$/.test(score.value)) throw new Error("分数必须是不小于 0 的整数。");
     const pair = way.value === "out" ? [member.user_id, other.value.trim()] : [other.value.trim(), member.user_id];
     return { source_id: pair[0], target_id: pair[1], score: Number(score.value) };
-  }, [field(item ? `对方（${item.name}）` : "对方 QQ 号", other), field("方向", way), field("改为", score, "亲密度是单向的，另一个方向不变。")]);
+  }, [field(item ? `对方（${item.name}）` : "对方 QQ 号", other), field("方向", way), field("改为", score, preset ? `现在是 ${item.given}。亲密度是单向的，另一个方向不变。` : "亲密度是单向的，另一个方向不变。")], preset?.reason);
 }
 
 function activityBlock() {
@@ -217,10 +227,10 @@ async function loadDay(date, host) {
  * 一次纠错：填理由 → 服务端核对 → 提交 → 自动回查。对象在打开时就固定为当前群和成员，
  * 切群会关闭对话框；确认框只显示服务端返回的计划。
  */
-function correct(action, title, params, controls = []) {
+function correct(action, title, params, controls = [], why = "") {
   const target = scopeId();
   const userId = member.user_id;
-  const reason = h("input", { maxLength: 500, required: true, placeholder: "会写入操作历史，例如：误触" });
+  const reason = h("input", { maxLength: 500, required: true, value: why, placeholder: "会写入操作历史，例如：误触" });
   const form = h("form", { onsubmit: async (event) => {
     event.preventDefault();
     try {

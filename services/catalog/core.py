@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,15 @@ except (
     aiohttp = None  # type: ignore[assignment]
 
 from ...models.errors import StorageError
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from ..storage import SQLiteStorage
 from .ingest import (
     PROVENANCE_KEYS,
@@ -162,9 +172,56 @@ class CatalogService:
                 )
         return added_characters, len(inserted_pools)
 
+    def plan_kinds(self) -> list[PlanKind]:
+        return [
+            PlanKind("catalog.fetch_images", self.prepare_fetch, run=self.fetch_images)
+        ]
+
+    def prepare_fetch(
+        self, _context: PlanContext, _params: Mapping[str, Any]
+    ) -> PlanDraft:
+        """管理员手动补下内置角色缺少的图片；自建角色的图片只能自己上传。"""
+
+        jobs = self._missing_builtin_images(refill=True)
+        if not jobs:
+            raise ValueError(
+                "内置角色的图片都已就绪。仍缺图片的是自建角色或清单没有提供图片的角色，请手动上传。"
+            )
+        size = sum(int(spec["bytes"]) for _character_id, spec in jobs)
+        return PlanDraft(
+            summary=summarize(
+                "补下内置角色图片",
+                changes=[
+                    change("缺少图片的角色", len({job[0] for job in jobs}), 0),
+                    change("待下载图片", len(jobs), 0),
+                ],
+                notes=[f"共约 {size / 1048576:.1f} MB，从图片原始来源下载并核对内容。"],
+            ),
+            data={},
+        )
+
+    async def fetch_images(
+        self, _context: PlanContext, _data: dict[str, Any], _choices: Mapping[str, Any]
+    ) -> PlanOutcome:
+        settings, _ = await asyncio.to_thread(self.storage.get_settings)
+        resources = settings["resources"]
+        report = await self.download_builtin_images(
+            timeout_seconds=resources["http_timeout_seconds"],
+            max_bytes=resources["image_max_bytes"],
+            max_pixels=resources["image_max_pixels"],
+            concurrency=resources["download_concurrency"],
+            refill=True,
+        )
+        result = {"downloaded": report.downloaded, "failed": len(report.unavailable)}
+        return PlanOutcome(
+            result,
+            AuditEntry("fetch_images", "catalog", "builtin", result),
+        )
+
     async def download_builtin_images(
         self,
         *,
+        refill: bool = False,
         timeout_seconds: float,
         max_bytes: int,
         max_pixels: int,
@@ -176,7 +233,7 @@ class CatalogService:
             raise StorageError(
                 "下载内置图片需要安装 requirements.txt 中声明的 aiohttp。"
             )
-        jobs = await asyncio.to_thread(self._missing_builtin_images)
+        jobs = await asyncio.to_thread(self._missing_builtin_images, refill)
         if not jobs:
             return DownloadReport(0, 0, ())
         semaphore = asyncio.Semaphore(max(1, concurrency))
@@ -220,13 +277,43 @@ class CatalogService:
                 failures.append(error)
         return DownloadReport(downloaded, already_present, tuple(failures))
 
-    def _missing_builtin_images(self):
+    def _missing_builtin_images(
+        self, refill: bool = False
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """清单中本地缺少的图片。
+
+        管理员删除的角色、以及编辑过的角色中被移除的图片不再下载；``refill`` 时连同
+        编辑过但已没有任何图片的角色一起补齐。
+        """
+
         manifest = self._load_manifest()
+        with self.storage.read() as db:
+            revisions = {
+                str(row["id"]): int(row["revision"])
+                for row in db.execute(
+                    "SELECT id,revision FROM characters WHERE deleted_at IS NULL"
+                )
+            }
+            linked: dict[str, set[str]] = {}
+            for row in db.execute(
+                "SELECT character_id,media_hash FROM character_images"
+            ):
+                linked.setdefault(str(row["character_id"]), set()).add(
+                    str(row["media_hash"])
+                )
         jobs: list[tuple[str, dict[str, Any]]] = []
         for character in manifest["characters"]:
+            character_id = character["id"]
+            if character_id not in revisions:
+                continue
+            current = linked.get(character_id, set())
+            wanted = revisions[character_id] == 1 or (refill and not current)
             for image in character.get("images", []):
-                if not self._image_is_available(image["sha256"]):
-                    jobs.append((character["id"], image))
+                digest = image["sha256"]
+                if (wanted or digest in current) and not self._image_is_available(
+                    digest
+                ):
+                    jobs.append((character_id, image))
         return jobs
 
     def _load_manifest(self) -> dict[str, Any]:
