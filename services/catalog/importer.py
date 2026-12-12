@@ -15,7 +15,15 @@ from typing import Any
 from ...models.errors import InvalidInputError, StorageError
 from ..storage import SQLiteStorage
 from . import package
-from .core import _atomic_content_write, _inspect_image
+from .ingest import (
+    CharacterEntry,
+    MediaItem,
+    inspect_image,
+    seed_pool,
+    store_media,
+    write_character,
+    write_content,
+)
 from .safe_fetch import (
     _mime_matches,
     _read_archive_image,
@@ -138,7 +146,7 @@ class CatalogImportService:
                                 extension,
                                 mime_type,
                             ) = await asyncio.to_thread(
-                                _inspect_image, payload, max_pixels
+                                inspect_image, payload, max_pixels
                             )
                             declared_mime = image.get("mime_type")
                             if declared_mime is not None and not _mime_matches(
@@ -165,9 +173,7 @@ class CatalogImportService:
                                     raise ValueError(f"素材 {key} 与实际内容不匹配")
                             staged = stage / "images" / f"{digest}.{extension}"
                             if not staged.exists():
-                                await asyncio.to_thread(
-                                    _atomic_content_write, staged, payload
-                                )
+                                await asyncio.to_thread(write_content, staged, payload)
                             image_plans.append(
                                 {
                                     "sha256": digest,
@@ -233,7 +239,7 @@ class CatalogImportService:
             ).encode("utf-8")
             plan_hash = hashlib.sha256(plan_bytes).hexdigest()
             plan_path = stage / "plan.json"
-            await asyncio.to_thread(_atomic_content_write, plan_path, plan_bytes)
+            await asyncio.to_thread(write_content, plan_path, plan_bytes)
             summary = self._summary(plan)
             report = {"summary": summary, "items": self._public_items(plan)}
             await asyncio.to_thread(
@@ -445,26 +451,13 @@ class CatalogImportService:
             if pool.get("status") in {"invalid", "blocked_conflict"}:
                 continue
             with self.storage.transaction() as db:
-                existing = db.execute(
-                    "SELECT deleted_at,mode FROM pools WHERE id=?", (pool["id"],)
-                ).fetchone()
-                if existing is None:
-                    db.execute(
-                        "INSERT INTO pools(id,name,mode,builtin,revision) VALUES(?,?,?,0,1)",
-                        (pool["id"], pool["name"], pool["mode"]),
-                    )
-                    results[f"pool:{pool['id']}"] = {"status": "created"}
+                key = f"pool:{pool['id']}"
+                if seed_pool(db, pool["id"], pool["name"], pool["mode"], builtin=False):
+                    results[key] = {"status": "created"}
                 else:
-                    results.setdefault(
-                        f"pool:{pool['id']}", {"status": "kept_existing"}
-                    )
+                    results.setdefault(key, {"status": "kept_existing"})
                 self._save_report(db, job_id, report, results)
 
-        pool_ids = {
-            pool["id"]
-            for pool in plan["pools"]
-            if pool.get("status") not in {"invalid", "blocked_conflict"}
-        }
         for item in plan["characters"]:
             character_id = item.get("id")
             if not item.get("valid"):
@@ -499,7 +492,7 @@ class CatalogImportService:
                 continue
             try:
                 result = self._commit_character(
-                    job_id, item, pool_ids, image_strategy, actor, now, report, results
+                    job_id, item, image_strategy, now, report, results
                 )
                 results[key] = {"id": character_id, **result}
             except StorageError as exc:
@@ -556,162 +549,77 @@ class CatalogImportService:
         self,
         job_id: str,
         item: dict[str, Any],
-        valid_pool_ids: set[str],
         image_strategy: str,
-        actor: str,
         now: int,
         report: dict[str, Any],
         results: dict[str, Any],
     ) -> dict[str, Any]:
         character_id = item["id"]
-        staged_images = []
-        for image in item["images"]:
-            ext = image["extension"]
-            path = self.staging_root / job_id / "images" / f"{image['sha256']}.{ext}"
-            if (
-                not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != image["sha256"]
-            ):
-                raise StorageError("角色素材暂存文件缺失或哈希不匹配")
-            staged_images.append((image, path))
-        with self.storage.transaction() as db:
-            existing = db.execute(
-                "SELECT revision,deleted_at,provenance_json FROM characters WHERE id=?",
-                (character_id,),
-            ).fetchone()
-            expected = int(item.get("existing_revision", 0))
-            current = int(existing["revision"]) if existing else 0
-            if current != expected:
-                raise StorageError(
-                    f"角色 {character_id} 版本已变化：预检 {expected}，当{current}"
-                )
-            if existing and existing["deleted_at"] is not None:
-                raise StorageError(f"角色 {character_id} 已软删除")
-            image_hashes = [image["sha256"] for image, _path in staged_images]
-            if existing and image_strategy == "append":
-                old_hashes = [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT media_hash FROM character_images WHERE character_id=? ORDER BY ordinal,media_hash",
-                        (character_id,),
-                    ).fetchall()
-                ]
-                image_hashes = list(dict.fromkeys([*old_hashes, *image_hashes]))
-            provenance = json.loads(existing["provenance_json"]) if existing else {}
-            provenance.update(item.get("provenance", {}))
-            provenance["import_pack"] = {
+        provenance = {
+            **item.get("provenance", {}),
+            "import_pack": {
                 "pack_id": item.get("_pack_id"),
                 "pack_version": item.get("_pack_version"),
-            }
-            provenance["import_image_sources"] = [
+            },
+            "import_image_sources": [
                 {
                     key: image[key]
                     for key in ("sha256", "source_url", "path")
                     if key in image
                 }
                 for image in item["images"]
-            ]
-            revision = current + 1
-            db.execute(
-                """INSERT INTO characters(id,name,aliases_json,gender,enabled,revision,provenance_json) VALUES(?,?,?,?,?,?,?)
-                       ON CONFLICT(id) DO UPDATE SET name=excluded.name,aliases_json=excluded.aliases_json,gender=excluded.gender,
-                       enabled=excluded.enabled,revision=excluded.revision,provenance_json=excluded.provenance_json""",
-                (
-                    character_id,
-                    item["name"],
-                    json.dumps(item["aliases"], ensure_ascii=False),
-                    item["gender"],
-                    int(item["enabled"]),
-                    revision,
-                    json.dumps(provenance, ensure_ascii=False),
+            ],
+        }
+        with self.storage.transaction() as db:
+            for image in item["images"]:
+                store_media(db, self.media_root, self._media_item(job_id, image), now)
+            written = write_character(
+                db,
+                CharacterEntry(
+                    id=character_id,
+                    name=item["name"],
+                    gender=item["gender"],
+                    enabled=item["enabled"],
+                    aliases=item["aliases"],
+                    provenance=provenance,
+                    image_hashes=[image["sha256"] for image in item["images"]],
+                    pool_ids=item["pool_ids"],
                 ),
+                expected_revision=int(item.get("existing_revision", 0)),
+                images="append" if image_strategy == "append" else "replace",
+                pools="match",
             )
-            self.media_root.mkdir(parents=True, exist_ok=True)
-            for image, staged in staged_images:
-                extension = image["extension"]
-                relative = Path("sha256") / f"{image['sha256']}.{extension}"
-                target = self.media_root / relative
-                if (
-                    not target.is_file()
-                    or hashlib.sha256(target.read_bytes()).hexdigest()
-                    != image["sha256"]
-                ):
-                    _atomic_content_write(target, staged.read_bytes())
-                db.execute(
-                    "INSERT OR IGNORE INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,?,?)",
-                    (
-                        image["sha256"],
-                        relative.as_posix(),
-                        image["mime_type"],
-                        image["bytes"],
-                        image["width"],
-                        image["height"],
-                        image.get("source_url"),
-                        now,
-                    ),
-                )
-            db.execute(
-                "DELETE FROM character_images WHERE character_id=?", (character_id,)
-            )
-            db.executemany(
-                "INSERT INTO character_images(character_id,media_hash,ordinal) VALUES(?,?,?)",
-                [
-                    (character_id, digest, index)
-                    for index, digest in enumerate(image_hashes)
-                ],
-            )
-            joined_pools, unresolved, wanted_pool_ids = [], [], set()
-            for pool_id in item["pool_ids"]:
-                row = db.execute(
-                    "SELECT mode,deleted_at FROM pools WHERE id=?", (pool_id,)
-                ).fetchone()
-                mode = (
-                    "wife"
-                    if item["gender"] == "female"
-                    else "husband"
-                    if item["gender"] == "male"
-                    else None
-                )
-                if pool_id in valid_pool_ids or (
-                    row
-                    and row["deleted_at"] is None
-                    and (mode is None or row["mode"] == mode)
-                ):
-                    if (
-                        row
-                        and row["deleted_at"] is None
-                        and (mode is None or row["mode"] == mode)
-                    ):
-                        db.execute(
-                            "INSERT OR IGNORE INTO pool_members(pool_id,character_id) VALUES(?,?)",
-                            (pool_id, character_id),
-                        )
-                        joined_pools.append(pool_id)
-                        wanted_pool_ids.add(pool_id)
-                else:
-                    unresolved.append(pool_id)
-            removed_pools = []
-            for row in db.execute(
-                "SELECT pool_id FROM pool_members WHERE character_id=?", (character_id,)
-            ).fetchall():
-                pool_id = str(row["pool_id"])
-                if pool_id not in wanted_pool_ids:
-                    db.execute(
-                        "DELETE FROM pool_members WHERE pool_id=? AND character_id=?",
-                        (pool_id, character_id),
-                    )
-                    removed_pools.append(pool_id)
             result = {
-                "status": "updated" if existing else "created",
-                "revision": revision,
-                "images": len(image_hashes),
-                "joined_pools": joined_pools,
-                "removed_pools": removed_pools,
-                "unresolved_pool_ids": unresolved,
+                "status": "created" if written.created else "updated",
+                "revision": written.revision,
+                "images": len(written.image_hashes),
+                "joined_pools": list(written.joined_pools),
+                "removed_pools": list(written.removed_pools),
+                "unresolved_pool_ids": list(written.unresolved_pools),
             }
             results[f"character:{character_id}"] = {"id": character_id, **result}
             self._save_report(db, job_id, report, results)
             return result
+
+    def _media_item(self, job_id: str, image: dict[str, Any]) -> MediaItem:
+        staged = (
+            self.staging_root
+            / job_id
+            / "images"
+            / f"{image['sha256']}.{image['extension']}"
+        )
+        if not staged.is_file():
+            raise StorageError("角色素材暂存文件缺失，请重新预检。")
+        return MediaItem(
+            digest=image["sha256"],
+            extension=image["extension"],
+            mime_type=image["mime_type"],
+            byte_size=image["bytes"],
+            width=image["width"],
+            height=image["height"],
+            load=staged.read_bytes,
+            source_url=image.get("source_url"),
+        )
 
     def _pool_exists(self, pool_id: str) -> bool:
         with self.storage.read() as db:

@@ -13,7 +13,14 @@ from typing import Any
 from ...models.errors import StorageError
 from ..config_schema import shared_defaults
 from ..storage import SQLiteStorage
-from .core import _atomic_content_write, inspect_uploaded_image
+from .ingest import (
+    CharacterEntry,
+    MediaItem,
+    inspect_uploaded_image,
+    store_media,
+    write_character,
+    write_pool,
+)
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,127}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
@@ -215,75 +222,21 @@ class CatalogAdminService:
     def _save_character(
         self, db: Any, data: dict[str, Any], actor: str, request_id: str, now: int
     ) -> dict[str, Any]:
-        row = db.execute(
-            "SELECT revision,deleted_at,provenance_json FROM characters WHERE id=?",
-            (data["id"],),
-        ).fetchone()
-        current = int(row["revision"]) if row else 0
-        if row and row["deleted_at"] is not None:
-            raise StorageError("已删除角色不能直接复用 ID。")
-        if current != data["expected_revision"]:
-            raise StorageError(
-                f"角色版本冲突：预期 {data['expected_revision']}，当前 {current}。"
-            )
-        mode = (
-            "wife"
-            if data["gender"] == "female"
-            else "husband"
-            if data["gender"] == "male"
-            else None
-        )
-        if data["pool_ids"]:
-            marks = ",".join("?" for _ in data["pool_ids"])
-            pools = db.execute(
-                f"SELECT id,mode,deleted_at FROM pools WHERE id IN ({marks})",
-                data["pool_ids"],
-            ).fetchall()
-            if len(pools) != len(data["pool_ids"]) or any(
-                p["deleted_at"] is not None or (mode and p["mode"] != mode)
-                for p in pools
-            ):
-                raise ValueError("角色池不存在、已删除或与角色性别不匹配。")
-        if data["image_hashes"]:
-            marks = ",".join("?" for _ in data["image_hashes"])
-            count = int(
-                db.execute(
-                    f"SELECT COUNT(*) FROM media_blobs WHERE hash IN ({marks})",
-                    data["image_hashes"],
-                ).fetchone()[0]
-            )
-            if count != len(data["image_hashes"]):
-                raise ValueError("角色引用了尚未上传的图片素材。")
-        provenance = dict(json.loads(row["provenance_json"])) if row else {}
-        provenance.update(data["provenance"])
-        revision = current + 1
-        db.execute(
-            """INSERT INTO characters(id,name,aliases_json,gender,enabled,revision,provenance_json)
-               VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,aliases_json=excluded.aliases_json,
-               gender=excluded.gender,enabled=excluded.enabled,revision=excluded.revision,provenance_json=excluded.provenance_json""",
-            (
-                data["id"],
-                data["name"],
-                json.dumps(data["aliases"], ensure_ascii=False),
-                data["gender"],
-                int(data["enabled"]),
-                revision,
-                json.dumps(provenance, ensure_ascii=False),
+        written = write_character(
+            db,
+            CharacterEntry(
+                id=data["id"],
+                name=data["name"],
+                gender=data["gender"],
+                enabled=data["enabled"],
+                aliases=data["aliases"],
+                provenance=data["provenance"],
+                image_hashes=data["image_hashes"],
+                pool_ids=data["pool_ids"],
             ),
+            expected_revision=data["expected_revision"],
         )
-        db.execute("DELETE FROM character_images WHERE character_id=?", (data["id"],))
-        db.executemany(
-            "INSERT INTO character_images(character_id,media_hash,ordinal) VALUES(?,?,?)",
-            [
-                (data["id"], digest, ordinal)
-                for ordinal, digest in enumerate(data["image_hashes"])
-            ],
-        )
-        db.execute("DELETE FROM pool_members WHERE character_id=?", (data["id"],))
-        db.executemany(
-            "INSERT INTO pool_members(pool_id,character_id) VALUES(?,?)",
-            [(pool_id, data["id"]) for pool_id in data["pool_ids"]],
-        )
+        revision = written.revision
         response = {"id": data["id"], "revision": revision}
         self._audit(
             db,
@@ -426,38 +379,13 @@ class CatalogAdminService:
     def _save_pool(
         self, db: Any, data: dict[str, Any], actor: str, now: int
     ) -> dict[str, Any]:
-        row = db.execute(
-            "SELECT revision,deleted_at,builtin FROM pools WHERE id=?", (data["id"],)
-        ).fetchone()
-        current = int(row["revision"]) if row else 0
-        if row and row["deleted_at"] is not None:
-            raise StorageError("已删除角色池不能直接复用 ID。")
-        if current != data["expected_revision"]:
-            raise StorageError(
-                f"角色池版本冲突：预期 {data['expected_revision']}，当前 {current}。"
-            )
-        if data["character_ids"]:
-            marks = ",".join("?" for _ in data["character_ids"])
-            rows = db.execute(
-                f"SELECT id,gender,deleted_at FROM characters WHERE id IN ({marks})",
-                data["character_ids"],
-            ).fetchall()
-            expected_gender = "female" if data["mode"] == "wife" else "male"
-            if len(rows) != len(data["character_ids"]) or any(
-                r["deleted_at"] is not None
-                or r["gender"] not in (expected_gender, "unspecified")
-                for r in rows
-            ):
-                raise ValueError("角色池包含不存在、已删除或性别不匹配的角色。")
-        revision = current + 1
-        db.execute(
-            "INSERT INTO pools(id,name,mode,builtin,revision) VALUES(?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,mode=excluded.mode,revision=excluded.revision",
-            (data["id"], data["name"], data["mode"], revision),
-        )
-        db.execute("DELETE FROM pool_members WHERE pool_id=?", (data["id"],))
-        db.executemany(
-            "INSERT INTO pool_members(pool_id,character_id) VALUES(?,?)",
-            [(data["id"], character_id) for character_id in data["character_ids"]],
+        revision = write_pool(
+            db,
+            data["id"],
+            data["name"],
+            data["mode"],
+            data["character_ids"],
+            expected_revision=data["expected_revision"],
         )
         self._audit(
             db,
@@ -692,22 +620,17 @@ class CatalogAdminService:
             payload, _MAX_PIXELS
         )
         digest = hashlib.sha256(payload).hexdigest()
-        relative = Path("sha256") / f"{digest}.{extension}"
-        target = self.media_root / relative
-        _atomic_content_write(target, payload)
+        item = MediaItem(
+            digest=digest,
+            extension=extension,
+            mime_type=mime_type,
+            byte_size=len(payload),
+            width=width,
+            height=height,
+            load=lambda: payload,
+        )
         with self.storage.transaction() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,NULL,?)",
-                (
-                    digest,
-                    relative.as_posix(),
-                    mime_type,
-                    len(payload),
-                    width,
-                    height,
-                    now,
-                ),
-            )
+            store_media(db, self.media_root, item, now)
         return {
             "hash": digest,
             "mime_type": mime_type,

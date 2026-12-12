@@ -8,7 +8,6 @@ import json
 import re
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 try:
@@ -18,12 +17,18 @@ except ModuleNotFoundError:
 
 from ...models.errors import InvalidInputError, StorageError
 from ..storage import SQLiteStorage
-from .core import (
-    _atomic_content_write,
-    _fetch_limited,
-    _inspect_image,
-    _validate_image_url,
+from .core import _fetch_limited, _validate_image_url
+from .ingest import (
+    PROVENANCE_KEYS,
+    CharacterEntry,
+    MediaItem,
     catalog_source_json,
+    inspect_image,
+    pool_accepts,
+    store_media,
+    write_baseline,
+    write_character,
+    write_pool,
 )
 from .safe_fetch import _PublicResolver
 
@@ -185,20 +190,13 @@ class CatalogSyncService:
                 if item["kind"] == "pool":
                     self._apply_pool(db, item)
             for item in selected:
-                source = catalog_source_json(item["source"], item["kind"])
-                db.execute(
-                    """INSERT INTO catalog_sync_baselines(entity_kind,entity_id,source_json,source_sha,commit_sha,updated_at)
-                              VALUES(?,?,?,?,?,?) ON CONFLICT(entity_kind,entity_id) DO UPDATE SET
-                              source_json=excluded.source_json,source_sha=excluded.source_sha,
-                              commit_sha=excluded.commit_sha,updated_at=excluded.updated_at""",
-                    (
-                        item["kind"],
-                        item["id"],
-                        source,
-                        hashlib.sha256(source.encode()).hexdigest(),
-                        plan["remote"]["commit_sha"],
-                        now,
-                    ),
+                write_baseline(
+                    db,
+                    item["kind"],
+                    item["source"],
+                    plan["remote"]["commit_sha"],
+                    now,
+                    overwrite=True,
                 )
             db.execute(
                 "INSERT INTO web_admin_audit(id,actor_username,action,entity_kind,entity_id,request_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -321,11 +319,7 @@ class CatalogSyncService:
                 if identifier not in characters:
                     raise ValueError(f"仓库角色池引用了缺失角色：{identifier}")
                 gender = characters[identifier]["gender"]
-                if gender not in (
-                    {"female", "unspecified"}
-                    if pool["mode"] == "wife"
-                    else {"male", "unspecified"}
-                ):
+                if not pool_accepts(pool["mode"], gender):
                     raise ValueError(f"仓库角色池与角色性别不匹配：{identifier}")
         return {"commit_sha": sha, "characters": characters, "pools": pools}
 
@@ -421,7 +415,7 @@ class CatalogSyncService:
                 ("pool", remote["pools"]),
             ):
                 for identifier, source in entities.items():
-                    source_json = catalog_source_json(source, kind)
+                    source_json = catalog_source_json(source)
                     baseline = db.execute(
                         "SELECT source_json FROM catalog_sync_baselines WHERE entity_kind=? AND entity_id=?",
                         (kind, identifier),
@@ -535,15 +529,7 @@ class CatalogSyncService:
             provenance = item.get("provenance", item)
             core["provenance"] = {
                 key: provenance.get(key)
-                for key in (
-                    "game",
-                    "gender_basis",
-                    "source_role_ids",
-                    "release_status",
-                    "material_status",
-                    "source_url",
-                    "verified_on",
-                )
+                for key in PROVENANCE_KEYS
                 if key in item or key in provenance
             }
         return core
@@ -600,11 +586,7 @@ class CatalogSyncService:
                         gender = options[("character", character_id)]["source"][
                             "gender"
                         ]
-                        if gender not in (
-                            {"female", "unspecified"}
-                            if pool["mode"] == "wife"
-                            else {"male", "unspecified"}
-                        ):
+                        if not pool_accepts(pool["mode"], gender):
                             incompatible.append(character_id)
                         continue
                     row = db.execute(
@@ -613,11 +595,7 @@ class CatalogSyncService:
                     ).fetchone()
                     if row is None or row["deleted_at"] is not None:
                         missing.append(character_id)
-                    elif row["gender"] not in (
-                        {"female", "unspecified"}
-                        if pool["mode"] == "wife"
-                        else {"male", "unspecified"}
-                    ):
+                    elif not pool_accepts(pool["mode"], row["gender"]):
                         incompatible.append(character_id)
                 if missing:
                     raise ValueError(
@@ -645,7 +623,7 @@ class CatalogSyncService:
 
     async def _download_images(
         self, selected: list[dict[str, Any]]
-    ) -> dict[str, tuple[dict[str, Any], bytes, str, str]]:
+    ) -> dict[str, MediaItem]:
         specs = {
             image["sha256"]: image
             for item in selected
@@ -662,7 +640,7 @@ class CatalogSyncService:
         if aiohttp is None:
             raise StorageError("同步图片需要安装 requirements.txt 中的 aiohttp。")
         timeout = aiohttp.ClientTimeout(total=30)
-        results: dict[str, tuple[dict[str, Any], bytes, str, str]] = {}
+        results: dict[str, MediaItem] = {}
         connector = aiohttp.TCPConnector(
             resolver=_PublicResolver(), use_dns_cache=False, limit=4
         )
@@ -685,11 +663,20 @@ class CatalogSyncService:
                     ):
                         raise ValueError(f"图片校验失败：{digest[:12]}")
                     width, height, extension, mime = await asyncio.to_thread(
-                        _inspect_image, payload, max_pixels
+                        inspect_image, payload, max_pixels
                     )
                     if (width, height) != (spec["width"], spec["height"]):
                         raise ValueError(f"图片尺寸不符：{digest[:12]}")
-                    results[digest] = (spec, payload, extension, mime)
+                    results[digest] = MediaItem(
+                        digest=digest,
+                        extension=extension,
+                        mime_type=mime,
+                        byte_size=len(payload),
+                        width=width,
+                        height=height,
+                        load=lambda: payload,
+                        source_url=spec["source_url"],
+                    )
 
             await asyncio.gather(*(one(digest, spec) for digest, spec in specs.items()))
         return results
@@ -698,95 +685,40 @@ class CatalogSyncService:
         self,
         db: Any,
         item: dict[str, Any],
-        images: dict[str, tuple[dict[str, Any], bytes, str, str]],
+        images: dict[str, MediaItem],
         now: int,
     ) -> None:
         source = item["source"]
-        old = db.execute(
-            "SELECT provenance_json FROM characters WHERE id=?", (item["id"],)
-        ).fetchone()
-        provenance = json.loads(old["provenance_json"]) if old else {}
-        provenance.update(
-            {
-                key: source[key]
-                for key in (
-                    "game",
-                    "gender_basis",
-                    "source_role_ids",
-                    "release_status",
-                    "material_status",
-                    "source_url",
-                    "verified_on",
-                )
-                if key in source
-            }
-        )
-        db.execute(
-            """INSERT INTO characters(id,name,aliases_json,gender,enabled,revision,provenance_json)
-                      VALUES(?,?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,aliases_json=excluded.aliases_json,
-                      gender=excluded.gender,enabled=excluded.enabled,revision=characters.revision+1,provenance_json=excluded.provenance_json""",
-            (
-                item["id"],
-                source["name"],
-                json.dumps(source.get("aliases", []), ensure_ascii=False),
-                source["gender"],
-                int(source["enabled"]),
-                json.dumps(provenance, ensure_ascii=False),
-            ),
-        )
-        existing = {
-            row[0]
-            for row in db.execute(
-                "SELECT media_hash FROM character_images WHERE character_id=?",
-                (item["id"],),
-            ).fetchall()
-        }
-        ordinal = int(
-            db.execute(
-                "SELECT COALESCE(MAX(ordinal),-1)+1 FROM character_images WHERE character_id=?",
-                (item["id"],),
-            ).fetchone()[0]
-        )
-        for image in source["images"]:
-            digest = image["sha256"]
+        hashes = [image["sha256"] for image in source["images"]]
+        for digest in hashes:
             if digest in images:
-                spec, payload, extension, mime = images[digest]
-                relative = Path("sha256") / f"{digest}.{extension}"
-                _atomic_content_write(self.media_root / relative, payload)
-                db.execute(
-                    """INSERT INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,?,?)
-                              ON CONFLICT(hash) DO UPDATE SET relative_path=excluded.relative_path,mime_type=excluded.mime_type,
-                              byte_size=excluded.byte_size,width=excluded.width,height=excluded.height,
-                              source_url=excluded.source_url,verified_at=excluded.verified_at""",
-                    (
-                        digest,
-                        relative.as_posix(),
-                        mime,
-                        len(payload),
-                        spec["width"],
-                        spec["height"],
-                        spec["source_url"],
-                        now,
-                    ),
-                )
-            if digest not in existing:
-                db.execute(
-                    "INSERT INTO character_images(character_id,media_hash,ordinal) VALUES(?,?,?)",
-                    (item["id"], digest, ordinal),
-                )
-                existing.add(digest)
-                ordinal += 1
+                store_media(db, self.media_root, images[digest], now)
+        write_character(
+            db,
+            CharacterEntry(
+                id=item["id"],
+                name=source["name"],
+                gender=source["gender"],
+                enabled=source["enabled"],
+                aliases=source.get("aliases", []),
+                provenance={
+                    key: source[key] for key in PROVENANCE_KEYS if key in source
+                },
+                image_hashes=hashes,
+            ),
+            expected_revision=item["revision"],
+            images="append",
+        )
 
     @staticmethod
     def _apply_pool(db: Any, item: dict[str, Any]) -> None:
         source = item["source"]
-        db.execute(
-            """INSERT INTO pools(id,name,mode,builtin,revision) VALUES(?,?,?,1,1)
-                      ON CONFLICT(id) DO UPDATE SET name=excluded.name,mode=excluded.mode,revision=pools.revision+1""",
-            (item["id"], source["name"], source["mode"]),
-        )
-        db.execute("DELETE FROM pool_members WHERE pool_id=?", (item["id"],))
-        db.executemany(
-            "INSERT INTO pool_members(pool_id,character_id) VALUES(?,?)",
-            [(item["id"], identifier) for identifier in source["character_ids"]],
+        write_pool(
+            db,
+            item["id"],
+            source["name"],
+            source["mode"],
+            source["character_ids"],
+            expected_revision=item["revision"],
+            builtin=True,
         )

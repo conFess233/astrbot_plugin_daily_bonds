@@ -14,7 +14,7 @@ from typing import Any
 from ...models.errors import StorageError
 from ..storage import SQLiteStorage
 from .admin import _ID, CatalogAdminService
-from .core import _atomic_content_write, inspect_uploaded_image
+from .ingest import MediaItem, inspect_uploaded_image, store_media, write_content
 
 # 文件名里常见的描述词：匹配角色名时去掉，不影响名称本身含这些字的角色（先做完整匹配）。
 _DESCRIPTORS = re.compile(
@@ -568,7 +568,7 @@ class BatchImagesService:
                 "excluded": False,
             }
             self._assign(item, job, self._characters())
-            _atomic_content_write(
+            write_content(
                 self.stage_root / job_id / "images" / f"{digest}.{ext}", payload
             )
             job["items"].append(item)
@@ -919,13 +919,18 @@ class BatchImagesService:
             for r in rows
         ):
             raise ValueError("同一角色图片的档案设置不一致，请统一调整。")
-        payloads = []
-        for item in rows:
-            path = self._image_path(job["job_id"], item)
-            payload = path.read_bytes()
-            if hashlib.sha256(payload).hexdigest() != item["hash"]:
-                raise StorageError("暂存图片内容已变化，请重新上传。")
-            payloads.append((item, payload))
+        media = [
+            MediaItem(
+                digest=item["hash"],
+                extension=item["extension"],
+                mime_type=item["mime_type"],
+                byte_size=item["byte_size"],
+                width=item["width"],
+                height=item["height"],
+                load=self._image_path(job["job_id"], item).read_bytes,
+            )
+            for item in rows
+        ]
         with self.storage.transaction() as db:
             current = self.catalog.get_character(first["target_id"])
             revision = current["revision"] if current else 0
@@ -966,21 +971,8 @@ class BatchImagesService:
             previous_hashes = set(hashes)
             hashes = list(dict.fromkeys([*hashes, *(r["hash"] for r in rows)]))
             added_images = len(set(hashes) - previous_hashes)
-            for item, payload in payloads:
-                relative = Path("sha256") / f"{item['hash']}.{item['extension']}"
-                _atomic_content_write(self.catalog.media_root / relative, payload)
-                db.execute(
-                    "INSERT OR IGNORE INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,NULL,?)",
-                    (
-                        item["hash"],
-                        str(relative),
-                        item["mime_type"],
-                        item["byte_size"],
-                        item["width"],
-                        item["height"],
-                        now,
-                    ),
-                )
+            for item in media:
+                store_media(db, self.catalog.media_root, item, now)
             data.update({"expected_revision": revision, "image_hashes": hashes})
             result = self.catalog._save_character(db, data, actor, request_id, now)
             for row in rows:
