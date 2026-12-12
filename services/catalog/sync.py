@@ -7,8 +7,7 @@ import hashlib
 import json
 import re
 import time
-import uuid
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 try:
@@ -17,13 +16,28 @@ except ModuleNotFoundError:
     aiohttp = None  # type: ignore[assignment]
 
 from ...models.errors import InvalidInputError, StorageError
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from ..storage import SQLiteStorage
-from .core import (
-    _atomic_content_write,
-    _fetch_limited,
-    _inspect_image,
-    _validate_image_url,
+from .core import _fetch_limited, _validate_image_url
+from .ingest import (
+    PROVENANCE_KEYS,
+    CharacterEntry,
+    MediaItem,
     catalog_source_json,
+    inspect_image,
+    pool_accepts,
+    store_media,
+    write_baseline,
+    write_character,
+    write_pool,
 )
 from .safe_fetch import _PublicResolver
 
@@ -39,11 +53,15 @@ class CatalogSyncService:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
         self.media_root = storage.database_path.parent / "media"
-        self._plans: dict[str, dict[str, Any]] = {}
-        self._lock = asyncio.Lock()
         self._remote_cache: tuple[int, dict[str, Any]] | None = None
 
-    async def check(self, *, actor: str, force: bool = False) -> dict[str, Any]:
+    def plan_kinds(self) -> list[PlanKind]:
+        return [PlanKind("catalog.sync", self.prepare, run=self.commit)]
+
+    async def prepare(
+        self, _context: PlanContext, params: Mapping[str, Any]
+    ) -> PlanDraft:
+        force = params.get("force") is True
         now = int(time.time())
         if not force and self._remote_cache and now - self._remote_cache[0] < 300:
             remote = self._remote_cache[1]
@@ -56,116 +74,101 @@ class CatalogSyncService:
                 raise ValueError("读取仓库角色配置失败，请稍后重试。") from exc
             self._remote_cache = (now, remote)
         items = await asyncio.to_thread(self._compare, remote)
-        token = str(uuid.uuid4())
-        self._plans[token] = {
-            "actor": actor,
-            "remote": remote,
-            "items": items,
-            "expires": now + 600,
-        }
-        self._plans = {
-            key: value for key, value in self._plans.items() if value["expires"] >= now
-        }
-        public = [
-            {
-                key: value
-                for key, value in item.items()
-                if key not in {"source", "revision"}
-            }
-            for item in items
+        actionable = [
+            item for item in items if item["status"] in {"new", "update", "conflict"}
         ]
-        return {
-            "preview_id": token,
-            "commit_sha": remote["commit_sha"],
-            "items": public,
-            "unavailable": bool(remote.get("unavailable")),
-            "updates": sum(
-                item["status"] in {"new", "update", "conflict"} for item in items
+        return PlanDraft(
+            summary=summarize(
+                "同步仓库角色配置",
+                subjects=[
+                    {
+                        "role": "仓库版本",
+                        "id": remote["commit_sha"],
+                        "name": _REPOSITORY,
+                    }
+                ],
+                changes=[change("可同步项目", 0, len(actionable))],
             ),
-            "expires_at": now + 600,
-        }
+            data={"commit_sha": remote["commit_sha"], "items": actionable},
+            details={
+                "commit_sha": remote["commit_sha"],
+                "items": [
+                    {
+                        key: value
+                        for key, value in item.items()
+                        if key not in {"source", "revision"}
+                    }
+                    for item in items
+                ],
+                "unavailable": bool(remote.get("unavailable")),
+                "updates": len(actionable),
+            },
+        )
 
-    async def commit(self, payload: dict[str, Any], *, actor: str) -> dict[str, Any]:
-        token = payload.get("preview_id")
-        if not isinstance(token, str):
-            raise InvalidInputError("请先检查仓库更新。")
-        plan = self._plans.get(token)
-        if plan is None or plan["actor"] != actor or plan["expires"] < int(time.time()):
-            raise ValueError("同步预览已过期，请重新检查。")
-        requested_characters = payload.get("characters", [])
-        requested_pools = payload.get("pools", [])
-        if (
-            not isinstance(requested_characters, list)
-            or not isinstance(requested_pools, list)
-            or any(
-                not isinstance(value, str)
-                for value in requested_characters + requested_pools
-            )
-        ):
-            raise ValueError("请选择要同步的角色和角色池。")
-        if len(set(requested_characters)) != len(requested_characters) or len(
-            set(requested_pools)
-        ) != len(requested_pools):
-            raise ValueError("同步选择包含重复 ID。")
+    async def commit(
+        self, context: PlanContext, plan: dict[str, Any], choices: Mapping[str, Any]
+    ) -> PlanOutcome:
+        requested: dict[str, list[str]] = {}
+        for kind, key in (("character", "characters"), ("pool", "pools")):
+            values = choices.get(key, [])
+            if not isinstance(values, list) or any(
+                not isinstance(value, str) for value in values
+            ):
+                raise ValueError("请选择要同步的角色和角色池。")
+            if len(set(values)) != len(values):
+                raise ValueError("同步选择包含重复 ID。")
+            requested[kind] = values
         chosen = {
-            (kind, identifier)
-            for kind, values in (
-                ("character", requested_characters),
-                ("pool", requested_pools),
-            )
-            for identifier in values
+            (kind, value) for kind, values in requested.items() for value in values
         }
         options = {(item["kind"], item["id"]): item for item in plan["items"]}
-        if not chosen or any(
-            key not in options
-            or options[key]["status"] not in {"new", "update", "conflict"}
-            for key in chosen
-        ):
+        if not chosen or not chosen <= options.keys():
             raise ValueError("同步选择为空或包含无效项目。")
-        async with self._lock:
-            if self._plans.get(token) is not plan:
-                raise ValueError("同步预览已被使用，请重新检查。")
-            await asyncio.to_thread(self._validate_dependencies, chosen, options)
-            selected = [options[key] for key in sorted(chosen)]
-            try:
-                images = await self._download_images(selected)
-            except (ValueError, StorageError):
-                raise
-            except Exception as exc:
-                raise ValueError(
-                    "所选角色图片下载失败，整批未写入，请稍后重试。"
-                ) from exc
-            await asyncio.to_thread(
-                self._commit_selected,
-                selected,
-                chosen,
-                options,
-                images,
-                plan,
-                actor,
-                requested_characters,
-                requested_pools,
-            )
-            self._plans.pop(token, None)
-            return {
-                "commit_sha": plan["remote"]["commit_sha"],
-                "characters": len(requested_characters),
-                "pools": len(requested_pools),
+        await asyncio.to_thread(self._validate_dependencies, chosen, options)
+        selected = [options[key] for key in sorted(chosen)]
+        try:
+            images = await self._download_images(selected)
+        except (ValueError, StorageError):
+            raise
+        except Exception as exc:
+            raise ValueError("所选角色图片下载失败，整批未写入，请稍后重试。") from exc
+        outcome = PlanOutcome(
+            {
+                "commit_sha": plan["commit_sha"],
+                "characters": len(requested["character"]),
+                "pools": len(requested["pool"]),
                 "images_added": len(images),
-            }
+            },
+            AuditEntry(
+                "catalog.sync",
+                "catalog",
+                plan["commit_sha"],
+                {"characters": requested["character"], "pools": requested["pool"]},
+            ),
+        )
+        await asyncio.to_thread(
+            self._commit_selected,
+            context,
+            selected,
+            chosen,
+            options,
+            images,
+            plan,
+            outcome,
+        )
+        return outcome
 
     def _commit_selected(
         self,
-        selected,
-        chosen,
-        options,
-        images,
-        plan,
-        actor,
-        requested_characters,
-        requested_pools,
-    ):
-        now = int(time.time())
+        context: PlanContext,
+        selected: list[dict[str, Any]],
+        chosen: set[tuple[str, str]],
+        options: dict[tuple[str, str], dict[str, Any]],
+        images: dict[str, MediaItem],
+        plan: dict[str, Any],
+        outcome: PlanOutcome,
+    ) -> None:
+        now = context.now
         with self.storage.transaction() as db:
             for item in selected:
                 table = "characters" if item["kind"] == "character" else "pools"
@@ -185,38 +188,15 @@ class CatalogSyncService:
                 if item["kind"] == "pool":
                     self._apply_pool(db, item)
             for item in selected:
-                source = catalog_source_json(item["source"], item["kind"])
-                db.execute(
-                    """INSERT INTO catalog_sync_baselines(entity_kind,entity_id,source_json,source_sha,commit_sha,updated_at)
-                              VALUES(?,?,?,?,?,?) ON CONFLICT(entity_kind,entity_id) DO UPDATE SET
-                              source_json=excluded.source_json,source_sha=excluded.source_sha,
-                              commit_sha=excluded.commit_sha,updated_at=excluded.updated_at""",
-                    (
-                        item["kind"],
-                        item["id"],
-                        source,
-                        hashlib.sha256(source.encode()).hexdigest(),
-                        plan["remote"]["commit_sha"],
-                        now,
-                    ),
-                )
-            db.execute(
-                "INSERT INTO web_admin_audit(id,actor_username,action,entity_kind,entity_id,request_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    str(uuid.uuid4()),
-                    actor,
-                    "catalog.sync",
-                    "catalog",
-                    plan["remote"]["commit_sha"],
-                    str(uuid.uuid4()),
-                    "",
-                    json.dumps(
-                        {"characters": requested_characters, "pools": requested_pools},
-                        ensure_ascii=False,
-                    ),
+                write_baseline(
+                    db,
+                    item["kind"],
+                    item["source"],
+                    plan["commit_sha"],
                     now,
-                ),
-            )
+                    overwrite=True,
+                )
+            context.finish(db, outcome)
 
     async def _fetch_remote(self) -> dict[str, Any]:
         if aiohttp is None:
@@ -321,11 +301,7 @@ class CatalogSyncService:
                 if identifier not in characters:
                     raise ValueError(f"仓库角色池引用了缺失角色：{identifier}")
                 gender = characters[identifier]["gender"]
-                if gender not in (
-                    {"female", "unspecified"}
-                    if pool["mode"] == "wife"
-                    else {"male", "unspecified"}
-                ):
+                if not pool_accepts(pool["mode"], gender):
                     raise ValueError(f"仓库角色池与角色性别不匹配：{identifier}")
         return {"commit_sha": sha, "characters": characters, "pools": pools}
 
@@ -421,7 +397,7 @@ class CatalogSyncService:
                 ("pool", remote["pools"]),
             ):
                 for identifier, source in entities.items():
-                    source_json = catalog_source_json(source, kind)
+                    source_json = catalog_source_json(source)
                     baseline = db.execute(
                         "SELECT source_json FROM catalog_sync_baselines WHERE entity_kind=? AND entity_id=?",
                         (kind, identifier),
@@ -535,15 +511,7 @@ class CatalogSyncService:
             provenance = item.get("provenance", item)
             core["provenance"] = {
                 key: provenance.get(key)
-                for key in (
-                    "game",
-                    "gender_basis",
-                    "source_role_ids",
-                    "release_status",
-                    "material_status",
-                    "source_url",
-                    "verified_on",
-                )
+                for key in PROVENANCE_KEYS
                 if key in item or key in provenance
             }
         return core
@@ -600,11 +568,7 @@ class CatalogSyncService:
                         gender = options[("character", character_id)]["source"][
                             "gender"
                         ]
-                        if gender not in (
-                            {"female", "unspecified"}
-                            if pool["mode"] == "wife"
-                            else {"male", "unspecified"}
-                        ):
+                        if not pool_accepts(pool["mode"], gender):
                             incompatible.append(character_id)
                         continue
                     row = db.execute(
@@ -613,11 +577,7 @@ class CatalogSyncService:
                     ).fetchone()
                     if row is None or row["deleted_at"] is not None:
                         missing.append(character_id)
-                    elif row["gender"] not in (
-                        {"female", "unspecified"}
-                        if pool["mode"] == "wife"
-                        else {"male", "unspecified"}
-                    ):
+                    elif not pool_accepts(pool["mode"], row["gender"]):
                         incompatible.append(character_id)
                 if missing:
                     raise ValueError(
@@ -645,7 +605,7 @@ class CatalogSyncService:
 
     async def _download_images(
         self, selected: list[dict[str, Any]]
-    ) -> dict[str, tuple[dict[str, Any], bytes, str, str]]:
+    ) -> dict[str, MediaItem]:
         specs = {
             image["sha256"]: image
             for item in selected
@@ -662,7 +622,7 @@ class CatalogSyncService:
         if aiohttp is None:
             raise StorageError("同步图片需要安装 requirements.txt 中的 aiohttp。")
         timeout = aiohttp.ClientTimeout(total=30)
-        results: dict[str, tuple[dict[str, Any], bytes, str, str]] = {}
+        results: dict[str, MediaItem] = {}
         connector = aiohttp.TCPConnector(
             resolver=_PublicResolver(), use_dns_cache=False, limit=4
         )
@@ -685,11 +645,20 @@ class CatalogSyncService:
                     ):
                         raise ValueError(f"图片校验失败：{digest[:12]}")
                     width, height, extension, mime = await asyncio.to_thread(
-                        _inspect_image, payload, max_pixels
+                        inspect_image, payload, max_pixels
                     )
                     if (width, height) != (spec["width"], spec["height"]):
                         raise ValueError(f"图片尺寸不符：{digest[:12]}")
-                    results[digest] = (spec, payload, extension, mime)
+                    results[digest] = MediaItem(
+                        digest=digest,
+                        extension=extension,
+                        mime_type=mime,
+                        byte_size=len(payload),
+                        width=width,
+                        height=height,
+                        load=lambda: payload,
+                        source_url=spec["source_url"],
+                    )
 
             await asyncio.gather(*(one(digest, spec) for digest, spec in specs.items()))
         return results
@@ -698,95 +667,40 @@ class CatalogSyncService:
         self,
         db: Any,
         item: dict[str, Any],
-        images: dict[str, tuple[dict[str, Any], bytes, str, str]],
+        images: dict[str, MediaItem],
         now: int,
     ) -> None:
         source = item["source"]
-        old = db.execute(
-            "SELECT provenance_json FROM characters WHERE id=?", (item["id"],)
-        ).fetchone()
-        provenance = json.loads(old["provenance_json"]) if old else {}
-        provenance.update(
-            {
-                key: source[key]
-                for key in (
-                    "game",
-                    "gender_basis",
-                    "source_role_ids",
-                    "release_status",
-                    "material_status",
-                    "source_url",
-                    "verified_on",
-                )
-                if key in source
-            }
-        )
-        db.execute(
-            """INSERT INTO characters(id,name,aliases_json,gender,enabled,revision,provenance_json)
-                      VALUES(?,?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,aliases_json=excluded.aliases_json,
-                      gender=excluded.gender,enabled=excluded.enabled,revision=characters.revision+1,provenance_json=excluded.provenance_json""",
-            (
-                item["id"],
-                source["name"],
-                json.dumps(source.get("aliases", []), ensure_ascii=False),
-                source["gender"],
-                int(source["enabled"]),
-                json.dumps(provenance, ensure_ascii=False),
-            ),
-        )
-        existing = {
-            row[0]
-            for row in db.execute(
-                "SELECT media_hash FROM character_images WHERE character_id=?",
-                (item["id"],),
-            ).fetchall()
-        }
-        ordinal = int(
-            db.execute(
-                "SELECT COALESCE(MAX(ordinal),-1)+1 FROM character_images WHERE character_id=?",
-                (item["id"],),
-            ).fetchone()[0]
-        )
-        for image in source["images"]:
-            digest = image["sha256"]
+        hashes = [image["sha256"] for image in source["images"]]
+        for digest in hashes:
             if digest in images:
-                spec, payload, extension, mime = images[digest]
-                relative = Path("sha256") / f"{digest}.{extension}"
-                _atomic_content_write(self.media_root / relative, payload)
-                db.execute(
-                    """INSERT INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,?,?)
-                              ON CONFLICT(hash) DO UPDATE SET relative_path=excluded.relative_path,mime_type=excluded.mime_type,
-                              byte_size=excluded.byte_size,width=excluded.width,height=excluded.height,
-                              source_url=excluded.source_url,verified_at=excluded.verified_at""",
-                    (
-                        digest,
-                        relative.as_posix(),
-                        mime,
-                        len(payload),
-                        spec["width"],
-                        spec["height"],
-                        spec["source_url"],
-                        now,
-                    ),
-                )
-            if digest not in existing:
-                db.execute(
-                    "INSERT INTO character_images(character_id,media_hash,ordinal) VALUES(?,?,?)",
-                    (item["id"], digest, ordinal),
-                )
-                existing.add(digest)
-                ordinal += 1
+                store_media(db, self.media_root, images[digest], now)
+        write_character(
+            db,
+            CharacterEntry(
+                id=item["id"],
+                name=source["name"],
+                gender=source["gender"],
+                enabled=source["enabled"],
+                aliases=source.get("aliases", []),
+                provenance={
+                    key: source[key] for key in PROVENANCE_KEYS if key in source
+                },
+                image_hashes=hashes,
+            ),
+            expected_revision=item["revision"],
+            images="append",
+        )
 
     @staticmethod
     def _apply_pool(db: Any, item: dict[str, Any]) -> None:
         source = item["source"]
-        db.execute(
-            """INSERT INTO pools(id,name,mode,builtin,revision) VALUES(?,?,?,1,1)
-                      ON CONFLICT(id) DO UPDATE SET name=excluded.name,mode=excluded.mode,revision=pools.revision+1""",
-            (item["id"], source["name"], source["mode"]),
-        )
-        db.execute("DELETE FROM pool_members WHERE pool_id=?", (item["id"],))
-        db.executemany(
-            "INSERT INTO pool_members(pool_id,character_id) VALUES(?,?)",
-            [(item["id"], identifier) for identifier in source["character_ids"]],
+        write_pool(
+            db,
+            item["id"],
+            source["name"],
+            source["mode"],
+            source["character_ids"],
+            expected_revision=item["revision"],
+            builtin=True,
         )

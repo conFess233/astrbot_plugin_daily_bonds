@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..models.errors import ConfigurationError
-from .message_merge import MESSAGE_ALIASES, SYSTEM_MESSAGES
+from .message_aliases import MESSAGE_ALIASES, SYSTEM_MESSAGES
 
 _FORMATTER = string.Formatter()
 # 每条回复（含 text）最多的预设数量，管理页 + 号使用同一上限。
@@ -47,6 +47,7 @@ FIELD_DESCRIPTIONS = {
     "feature": "被关闭的功能名称，如强娶、抢夺、亲密度排行",
     "reason": "不能选这个人的原因，如“这是你自己”“ta 是机器人”",
     "invite_id": "当前赠送邀请编号",
+    "setting_command": "重新开启这一项的指令",
     "accept_keyword": "接受赠送邀请的指令关键词",
     "limit": "待处理赠送邀请数量上限",
     "code": "操作结果代码",
@@ -81,6 +82,7 @@ _VARIABLE_DEFAULTS = {
     "candidates": "",
     "name": "",
     "pity_bonus": "",
+    "setting_command": "姻缘设置",
 }
 
 MESSAGE_CONTEXT: ContextVar[Mapping[str, Any]] = ContextVar(
@@ -104,6 +106,9 @@ IMAGE_KEYS = {
     "my_collection",
     "character_info",
     "group_stats",
+    "character_list",
+    "group_rules",
+    "my_settings",
     "force_success",
     "designated",
     "capacity_full",
@@ -132,6 +137,7 @@ EXTRA_FIELDS = {
     "rank_group_intimacy": {"group_name", "群名"},
     "query_affection": {"name", "target_name", "forward_score", "reverse_score"},
     "group_stats": {"group_name", "群名", "days"},
+    "group_rules": {"group_name", "群名"},
     "force_success": {"pity_bonus"},
     "force_failed": {"pity_bonus"},
 }
@@ -267,12 +273,9 @@ class MessageText(str):
 @lru_cache(maxsize=1)
 def _default_messages() -> dict[str, Any]:
     path = (
-        Path(__file__).resolve().parents[1]
-        / "resources"
-        / "defaults"
-        / "default-config.json"
+        Path(__file__).resolve().parents[1] / "resources" / "defaults" / "messages.json"
     )
-    return json.loads(path.read_text(encoding="utf-8"))["messages"]
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def template_fields() -> dict[str, dict[str, Any]]:
@@ -305,8 +308,10 @@ def template_fields() -> dict[str, dict[str, Any]]:
                 "affection_value",
             }:
                 result[path]["descriptions"]["name"] = "查询或排行所属的用户名称"
-            elif "name" in allowed and section == "errors" and (
-                key.startswith(("admin_set_", "character_"))
+            elif (
+                "name" in allowed
+                and section == "errors"
+                and (key.startswith(("admin_set_", "character_")))
             ):
                 result[path]["descriptions"]["name"] = "指令中输入的角色名称或别名"
             elif "name" in allowed and key.startswith("capacity_full"):
@@ -327,7 +332,11 @@ def quote_enabled(config: Mapping[str, Any], choice: Any) -> bool:
     if choice == "off":
         return False
     render = config.get("render")
-    return bool(render.get("quote_default", False)) if isinstance(render, Mapping) else False
+    return (
+        bool(render.get("quote_default", False))
+        if isinstance(render, Mapping)
+        else False
+    )
 
 
 def render_message(

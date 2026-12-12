@@ -26,6 +26,18 @@ class GameplayBase:
         self.storage = storage
         self.chooser = chooser or random.SystemRandom()
 
+    @staticmethod
+    def _opted_out(db: sqlite3.Connection, scope_id: int) -> set[str]:
+        """自己选择不参与娶群友的人：不再成为新关系的对象。"""
+
+        return {
+            str(row[0])
+            for row in db.execute(
+                "SELECT user_id FROM member_preferences WHERE scope_id=? AND join_member=0",
+                (scope_id,),
+            )
+        }
+
     def _valid_candidates(
         self,
         db: sqlite3.Connection,
@@ -39,7 +51,7 @@ class GameplayBase:
         require_unoccupied: bool = True,
     ) -> list[Candidate]:
         output: list[Candidate] = []
-        seen: set[str] = set()
+        seen: set[str] = self._opted_out(db, scope_id) if mode == "member" else set()
         for candidate in candidates:
             if candidate.subject_id in seen:
                 continue

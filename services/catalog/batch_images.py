@@ -8,13 +8,23 @@ import re
 import threading
 import unicodedata
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ...models.errors import StorageError
+from ..plans import (
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+    write_audit,
+)
 from ..storage import SQLiteStorage
 from .admin import _ID, CatalogAdminService
-from .core import _atomic_content_write, inspect_uploaded_image
+from .ingest import MediaItem, inspect_uploaded_image, store_media, write_content
 
 # 文件名里常见的描述词：匹配角色名时去掉，不影响名称本身含这些字的角色（先做完整匹配）。
 _DESCRIPTORS = re.compile(
@@ -48,6 +58,14 @@ class BatchImagesService:
         self.catalog = CatalogAdminService(storage, data_root / "media")
         # ponytail: 串行化本机批量草稿；并行批次吞吐成为瓶颈后再按 job 加锁。
         self._lock = threading.RLock()
+
+    def plan_kinds(self) -> list[PlanKind]:
+        return [PlanKind("catalog.batch_images", self.prepare, run=self.commit)]
+
+    def validate_defaults(self, value: Any) -> dict[str, Any]:
+        settings = self._settings(value)
+        self._validate_pools(settings)
+        return settings
 
     @staticmethod
     def _settings(value: Any) -> dict[str, Any]:
@@ -568,7 +586,7 @@ class BatchImagesService:
                 "excluded": False,
             }
             self._assign(item, job, self._characters())
-            _atomic_content_write(
+            write_content(
                 self.stage_root / job_id / "images" / f"{digest}.{ext}", payload
             )
             job["items"].append(item)
@@ -774,74 +792,69 @@ class BatchImagesService:
                 ):
                     raise ValueError("角色池不存在或与性别不匹配。")
 
-    def commit(
-        self,
-        job_id: str,
-        row_ids: list[str],
-        request_id: str,
-        *,
-        actor: str,
-        now: int,
-        relative_path: str = "",
-    ) -> dict[str, Any]:
+    def prepare(self, context: PlanContext, params: Mapping[str, Any]) -> PlanDraft:
+        job_id, row_ids = params.get("job_id"), params.get("row_ids")
         with self._lock:
-            job = self.get(job_id, actor=actor, now=now)
-            request_id = CatalogAdminService._request_id(request_id)
-            row_ids = CatalogAdminService._string_list(
-                row_ids,
-                "确认图片",
-                maximum=job["limits"]["entries"],
-                item_max=64,
-                unique=True,
-            )
-            if not row_ids:
-                raise ValueError("请选择要确认导入的图片。")
-            lookup = {r["row_id"]: r for r in job["items"]}
-            if any(row_id not in lookup for row_id in row_ids):
-                raise ValueError("所选图片不存在。")
+            job = self.get(job_id, actor=context.actor, now=context.now)
+            rows = self._selected_rows(job, row_ids)
+            # 摘要取自已保存的草稿；_overflow 只是按当前图库重新标记重复图片。
+            digests = {row["row_id"]: _row_digest(row) for row in rows}
             self._overflow(job)
-            fields = (
-                "target_id",
-                "hash",
-                "name",
-                "gender",
-                "pool_ids",
-                "enabled",
-                "existing",
-                "expected_revision",
-                "manual_approved",
-                "excluded",
-            )
-            selected = [
-                {"row_id": row_id, **{key: lookup[row_id].get(key) for key in fields}}
-                for row_id in sorted(row_ids)
-            ]
-            digest = hashlib.sha256(
-                json.dumps(
-                    {"job_id": job_id, "items": selected}, sort_keys=True
-                ).encode()
-            ).hexdigest()
-            with self.storage._lock:
-                prior = (
-                    self.storage._connection()
-                    .execute(
-                        "SELECT request_hash,response_json FROM web_admin_dedup WHERE actor_username=? AND endpoint='batch-images/commit' AND request_id=?",
-                        (actor, request_id),
-                    )
-                    .fetchone()
-                )
-            if prior:
-                if prior["request_hash"] != digest:
-                    raise StorageError("request_id 已用于不同导入提交。")
-                return json.loads(prior["response_json"])
+        pending = [row for row in rows if row["status"] == "pending"]
+        targets = {row["target_id"]: row for row in pending}
+        created = [row for row in targets.values() if not row["existing"]]
+        return PlanDraft(
+            summary=summarize(
+                "批量导入图片",
+                changes=[
+                    change("图片", 0, len(pending)),
+                    change("新建角色", 0, len(created)),
+                    change("追加图片的已有角色", 0, len(targets) - len(created)),
+                ],
+            ),
+            data={
+                "job_id": job_id,
+                "digests": digests,
+            },
+        )
+
+    @staticmethod
+    def _selected_rows(job: dict[str, Any], row_ids: Any) -> list[dict[str, Any]]:
+        row_ids = CatalogAdminService._string_list(
+            row_ids,
+            "确认图片",
+            maximum=job["limits"]["entries"],
+            item_max=64,
+            unique=True,
+        )
+        if not row_ids:
+            raise ValueError("请选择要确认导入的图片。")
+        lookup = {row["row_id"]: row for row in job["items"]}
+        if any(row_id not in lookup for row_id in row_ids):
+            raise ValueError("所选图片不存在。")
+        return [lookup[row_id] for row_id in row_ids]
+
+    def commit(
+        self, context: PlanContext, data: dict[str, Any], _choices: Mapping[str, Any]
+    ) -> PlanOutcome:
+        """按目标角色分组提交，每组一个事务；失败的组留在草稿里等待修正。"""
+
+        with self._lock:
+            job = self.get(data["job_id"], actor=context.actor, now=context.now)
+            selected = self._selected_rows(job, list(data["digests"]))
+            if any(
+                row["status"] != "imported"
+                and _row_digest(row) != data["digests"][row["row_id"]]
+                for row in selected
+            ):
+                raise StorageError("图片草稿已变化，请重新核对后导入。")
+            self._overflow(job)
             groups: dict[str, list[dict[str, Any]]] = {}
             skipped_duplicates = 0
-            for row_id in row_ids:
-                item = lookup[row_id]
+            for item in selected:
                 if item.get("duplicate_skip") and item["status"] == "skipped":
                     skipped_duplicates += 1
-                    continue
-                if item["status"] != "imported":
+                elif item["status"] != "imported":
                     groups.setdefault(item["target_id"], []).append(item)
             imported, failed = [], []
             for target, rows in groups.items():
@@ -863,7 +876,7 @@ class BatchImagesService:
                     ]
                     if any(r.get("errors") for r in pending_group):
                         raise ValueError("角色图片组含有错误，请先修正或排除失败项。")
-                    result = self._commit_group(job, rows, actor, request_id, now)
+                    result = self._commit_group(context, job, rows)
                     imported.append(result)
                 except (ValueError, TypeError, StorageError, OSError) as exc:
                     message = str(exc)
@@ -877,35 +890,20 @@ class BatchImagesService:
                             "error": message,
                         }
                     )
-                    self._save(job, actor)
+                    self._save(job, context.actor)
             self._overflow(job)
-            self._save(job, actor)
-            response = {
-                "job": job,
-                "imported": imported,
-                "failed": failed,
-                "skipped_duplicates": skipped_duplicates,
-            }
-            with self.storage.transaction() as db:
-                db.execute(
-                    "INSERT INTO web_admin_dedup(actor_username,endpoint,request_id,request_hash,response_json,created_at) VALUES(?,'batch-images/commit',?,?,?,?)",
-                    (
-                        actor,
-                        request_id,
-                        digest,
-                        json.dumps(response, ensure_ascii=False),
-                        now,
-                    ),
-                )
-            return response
+            self._save(job, context.actor)
+            return PlanOutcome(
+                {
+                    "job": job,
+                    "imported": imported,
+                    "failed": failed,
+                    "skipped_duplicates": skipped_duplicates,
+                }
+            )
 
     def _commit_group(
-        self,
-        job: dict[str, Any],
-        rows: list[dict[str, Any]],
-        actor: str,
-        request_id: str,
-        now: int,
+        self, context: PlanContext, job: dict[str, Any], rows: list[dict[str, Any]]
     ) -> dict[str, Any]:
         first = rows[0]
         if any(
@@ -919,13 +917,18 @@ class BatchImagesService:
             for r in rows
         ):
             raise ValueError("同一角色图片的档案设置不一致，请统一调整。")
-        payloads = []
-        for item in rows:
-            path = self._image_path(job["job_id"], item)
-            payload = path.read_bytes()
-            if hashlib.sha256(payload).hexdigest() != item["hash"]:
-                raise StorageError("暂存图片内容已变化，请重新上传。")
-            payloads.append((item, payload))
+        media = [
+            MediaItem(
+                digest=item["hash"],
+                extension=item["extension"],
+                mime_type=item["mime_type"],
+                byte_size=item["byte_size"],
+                width=item["width"],
+                height=item["height"],
+                load=self._image_path(job["job_id"], item).read_bytes,
+            )
+            for item in rows
+        ]
         with self.storage.transaction() as db:
             current = self.catalog.get_character(first["target_id"])
             revision = current["revision"] if current else 0
@@ -966,23 +969,12 @@ class BatchImagesService:
             previous_hashes = set(hashes)
             hashes = list(dict.fromkeys([*hashes, *(r["hash"] for r in rows)]))
             added_images = len(set(hashes) - previous_hashes)
-            for item, payload in payloads:
-                relative = Path("sha256") / f"{item['hash']}.{item['extension']}"
-                _atomic_content_write(self.catalog.media_root / relative, payload)
-                db.execute(
-                    "INSERT OR IGNORE INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at) VALUES(?,?,?,?,?,?,NULL,?)",
-                    (
-                        item["hash"],
-                        str(relative),
-                        item["mime_type"],
-                        item["byte_size"],
-                        item["width"],
-                        item["height"],
-                        now,
-                    ),
-                )
+            for item in media:
+                store_media(db, self.catalog.media_root, item, context.now)
             data.update({"expected_revision": revision, "image_hashes": hashes})
-            result = self.catalog._save_character(db, data, actor, request_id, now)
+            saved = self.catalog.save_character(db, data)
+            assert saved.audit is not None
+            write_audit(db, saved.audit, context.actor, context.plan_id, context.now)
             for row in rows:
                 row.update({"status": "imported", "errors": []})
             for row in job["items"]:
@@ -991,8 +983,8 @@ class BatchImagesService:
                     and row["status"] != "imported"
                 ):
                     row["existing"] = True
-                    row["expected_revision"] = result["revision"]
-            self._save(job, actor, db)
+                    row["expected_revision"] = saved.result["revision"]
+            self._save(job, context.actor, db)
         return {
             "id": first["target_id"],
             "name": data["name"],
@@ -1001,3 +993,20 @@ class BatchImagesService:
             "duplicate_images": len(rows) - added_images,
             "pool_ids": data["pool_ids"],
         }
+
+
+def _row_digest(row: dict[str, Any]) -> str:
+    fields = (
+        "target_id",
+        "hash",
+        "name",
+        "gender",
+        "pool_ids",
+        "enabled",
+        "existing",
+        "expected_revision",
+        "manual_approved",
+        "excluded",
+    )
+    content = {key: row.get(key) for key in fields}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()

@@ -1,4 +1,4 @@
-"""Audited preview/commit flows for explicit administrative corrections."""
+"""管理员纠错：结束关系、修正亲密度与活跃度、清零计数、重置当前周期。"""
 
 from __future__ import annotations
 
@@ -7,210 +7,287 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..models.errors import StorageError
+from .plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    describe_member,
+    describe_scope,
+    summarize,
+)
 from .storage import SQLiteStorage
 
 _COUNTERS = {
-    "normal_draws",
-    "designated_draws",
-    "steal_attempts",
-    "force_attempts",
-    "stolen_successes",
-    "divorces",
+    "normal_draws": "普通抽取",
+    "designated_draws": "指定抽取",
+    "steal_attempts": "抢夺次数",
+    "force_attempts": "强娶次数",
+    "stolen_successes": "抢夺成功",
+    "divorces": "离婚次数",
 }
-_MODES = {"wife", "husband", "member"}
+_MODES = {"wife": "老婆", "husband": "老公", "member": "娶群友"}
+_ACTIONS = {
+    "relationship_end": "结束关系",
+    "intimacy_set": "修改亲密度",
+    "activity_set": "修改活跃度",
+    "counter_reset": "清零每日计数",
+    "period_reset_relations": "重置关系",
+    "period_reset_counters": "重置每日数据",
+}
+
+
+def _require_members(
+    db: sqlite3.Connection, scope_id: int, spec: Mapping[str, Any]
+) -> None:
+    """QQ 号必须在本群出现过（含已退群的成员），避免输错号码后写入无主数据。"""
+
+    for key in ("user_id", "source_id", "target_id"):
+        user_id = spec.get(key)
+        if user_id is None:
+            continue
+        known = db.execute(
+            """SELECT 1 FROM members WHERE scope_id=:scope AND user_id=:user
+               UNION ALL SELECT 1 FROM daily_counters WHERE scope_id=:scope AND user_id=:user
+               UNION ALL SELECT 1 FROM intimacy_edges WHERE scope_id=:scope AND (source_id=:user OR target_id=:user)
+               UNION ALL SELECT 1 FROM activity_seconds WHERE scope_id=:scope AND user_id=:user
+               LIMIT 1""",
+            {"scope": scope_id, "user": user_id},
+        ).fetchone()
+        if known is None:
+            raise ValueError(f"本群没有 QQ 号为 {user_id} 的成员记录，请核对号码。")
+
+
+def _period_note(db: sqlite3.Connection, period_id: str) -> str:
+    row = db.execute(
+        "SELECT starts_at,ends_at,timezone FROM periods WHERE id=?", (period_id,)
+    ).fetchone()
+    start, end = (
+        datetime.fromtimestamp(int(row[key]), ZoneInfo(row["timezone"])).strftime(
+            "%m-%d %H:%M"
+        )
+        for key in ("starts_at", "ends_at")
+    )
+    return f"当前周期：{start} 至 {end}"
+
+
+def _local_time(db: sqlite3.Connection, scope_id: int, second: int) -> str:
+    row = db.execute(
+        "SELECT timezone FROM periods WHERE scope_id=? ORDER BY sequence DESC LIMIT 1",
+        (scope_id,),
+    ).fetchone()
+    zone = ZoneInfo(row["timezone"] if row else "Asia/Shanghai")
+    return datetime.fromtimestamp(second, zone).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class AdminCorrectionService:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
 
-    def preview(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
-        action = payload.get("action")
-        if action not in {
-            "relationship_end",
-            "intimacy_set",
-            "activity_set",
-            "counter_reset",
-            "period_reset_relations",
-            "period_reset_counters",
-        }:
-            raise ValueError("纠错操作类型无效。")
+    def plan_kinds(self) -> list[PlanKind]:
+        return [
+            PlanKind(f"members.{action}", self.prepare, apply=self.apply)
+            for action in _ACTIONS
+        ]
+
+    def prepare(self, context: PlanContext, payload: Mapping[str, Any]) -> PlanDraft:
+        action = context.kind.removeprefix("members.")
         scope_id = payload.get("scope_id")
         if isinstance(scope_id, bool) or not isinstance(scope_id, int) or scope_id < 1:
-            raise ValueError("scope_id 必须是插件内的整数作用域。")
+            raise ValueError("纠错操作必须指定群。")
         spec = self._normalize_spec(action, payload)
-        if action in {
-            "period_reset_relations",
-            "period_reset_counters",
-        } and not payload.get("reason"):
-            label = "重置关系" if action == "period_reset_relations" else "重置每日数据"
-            reason = f"管理员{label}：群作用域 {scope_id}，玩法 {spec['mode']}"
+        if action.startswith("period_reset") and not payload.get("reason"):
+            reason = (
+                f"管理员{_ACTIONS[action]}（{_MODES.get(spec['mode'], '全部玩法')}）"
+            )
         else:
             reason = self._text(payload.get("reason"), "纠错理由", 500)
         config_revision = self._config_revision(scope_id)
-        with self.storage.transaction() as db:
-            if (
-                db.execute("SELECT 1 FROM scopes WHERE id=?", (scope_id,)).fetchone()
-                is None
-            ):
-                raise ValueError("scope_id 不属于当前插件实例。")
+        with self.storage.read() as db:
+            scope = describe_scope(db, scope_id)
+            _require_members(db, scope_id, spec)
             target, before, after = self._capture(
-                db, scope_id, action, spec, reason, now
+                db, scope_id, action, spec, reason, context.now
             )
-            preflight_id = str(uuid.uuid4())
-            db.execute(
-                """INSERT INTO web_admin_action_preflights(id,actor_username,scope_id,action,target_key,reason,spec_json,before_json,after_json,config_revision,created_at,expires_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    preflight_id,
-                    actor,
-                    scope_id,
-                    action,
-                    target,
-                    reason,
-                    json.dumps(spec, ensure_ascii=False),
-                    json.dumps(before, ensure_ascii=False, sort_keys=True),
-                    json.dumps(after, ensure_ascii=False, sort_keys=True),
-                    config_revision,
-                    now,
-                    now + 600,
-                ),
-            )
-        return {
-            "preflight_id": preflight_id,
-            "action": action,
+            summary = self._summarize(db, scope, action, spec, before, after)
+        data = {
             "scope_id": scope_id,
-            "target": target,
+            "action": action,
+            "spec": spec,
             "reason": reason,
+            "target": target,
             "before": before,
-            "after": after,
             "config_revision": config_revision,
-            "expires_at": now + 600,
         }
-
-    def commit(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
-        preflight_id = self._text(payload.get("preflight_id"), "preflight_id", 64)
-        request_id = self._text(payload.get("request_id"), "request_id", 128)
-        expected_revision = self._text(
-            payload.get("expected_revision"), "expected_revision", 128
-        )
-        request_body = {
-            "preflight_id": preflight_id,
-            "expected_revision": expected_revision,
-        }
-        request_hash = hashlib.sha256(
-            json.dumps(request_body, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        with self.storage.transaction() as db:
-            prior = db.execute(
-                "SELECT request_hash,response_json FROM web_admin_dedup WHERE actor_username=? AND endpoint='admin/commit' AND request_id=?",
-                (actor, request_id),
-            ).fetchone()
-            if prior:
-                if prior["request_hash"] != request_hash:
-                    raise StorageError("request_id 已用于不同纠错提交。")
-                return json.loads(prior["response_json"])
-            row = db.execute(
-                "SELECT * FROM web_admin_action_preflights WHERE id=? AND actor_username=?",
-                (preflight_id, actor),
-            ).fetchone()
-            if (
-                row is None
-                or int(row["expires_at"]) < now
-                or row["consumed_at"] is not None
-            ):
-                raise StorageError("纠错预检不存在、已过期或已提交，请重新预检。")
-            config_revision = self._config_revision(int(row["scope_id"]))
-            if (
-                expected_revision != config_revision
-                or expected_revision != row["config_revision"]
-            ):
-                raise StorageError("配置版本已变化，请重新预检。")
-            spec = json.loads(row["spec_json"])
-            target, before, after = self._capture(
-                db, int(row["scope_id"]), row["action"], spec, row["reason"], now
-            )
-            if target != row["target_key"] or before != json.loads(row["before_json"]):
-                raise StorageError("目标数据已变化，请重新预检。")
-            self._apply(
-                db,
-                row["action"],
-                int(row["scope_id"]),
-                spec,
-                after,
-                actor,
-                request_id,
-                config_revision,
-                now,
-            )
-            db.execute(
-                "UPDATE web_admin_action_preflights SET consumed_at=? WHERE id=?",
-                (now, preflight_id),
-            )
-            response = {
-                "applied": True,
-                "action": row["action"],
-                "scope_id": int(row["scope_id"]),
+        return PlanDraft(
+            summary=summary,
+            data=data,
+            details={
+                "action": action,
+                "scope_id": scope_id,
                 "target": target,
+                "reason": reason,
                 "before": before,
                 "after": after,
-                "config_revision": config_revision,
-            }
-            details = json.dumps({"before": before, "after": after}, ensure_ascii=False)
-            db.execute(
-                "INSERT INTO web_admin_audit(id,actor_username,action,entity_kind,entity_id,request_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    str(uuid.uuid4()),
-                    actor,
-                    row["action"],
-                    "correction",
-                    target,
-                    request_id,
-                    row["reason"],
-                    details,
-                    now,
-                ),
+            },
+            scope_id=scope_id,
+        )
+
+    def apply(
+        self,
+        db: sqlite3.Connection,
+        context: PlanContext,
+        data: dict[str, Any],
+        _choices: Mapping[str, Any],
+    ) -> PlanOutcome:
+        scope_id, action, spec = data["scope_id"], data["action"], data["spec"]
+        config_revision = self._config_revision(scope_id)
+        if config_revision != data["config_revision"]:
+            raise StorageError("配置版本已变化，请重新生成计划。")
+        target, before, after = self._capture(
+            db, scope_id, action, spec, data["reason"], context.now
+        )
+        if target != data["target"] or before != data["before"]:
+            raise StorageError("目标数据已变化，请重新生成计划。")
+        self._apply(db, action, scope_id, spec, after, context.now)
+        details = {"spec": spec, "before": before, "after": after}
+        period = db.execute(
+            "SELECT id FROM periods WHERE scope_id=? AND state='current'", (scope_id,)
+        ).fetchone()
+        db.execute(
+            "INSERT INTO operation_log(id,scope_id,period_id,mode,kind,actor_id,actor_type,result_code,config_revision,data_json,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(uuid.uuid4()),
+                scope_id,
+                period["id"] if period else None,
+                None if spec.get("mode") == "all" else spec.get("mode"),
+                action,
+                context.actor,
+                "dashboard",
+                "ADMIN_APPLIED",
+                config_revision,
+                json.dumps(details, ensure_ascii=False),
+                data["reason"],
+                context.now,
+            ),
+        )
+        return PlanOutcome(
+            result={
+                "applied": True,
+                "action": action,
+                "scope_id": scope_id,
+                "target": target,
+                **details,
+            },
+            audit=AuditEntry(action, "correction", target, details, data["reason"]),
+        )
+
+    @staticmethod
+    def _summarize(
+        db: sqlite3.Connection,
+        scope: dict[str, Any],
+        action: str,
+        spec: dict[str, Any],
+        before: dict[str, Any],
+        after: dict[str, Any],
+    ) -> dict[str, Any]:
+        """管理页确认框用的完整说明：哪个机器人、哪个群、谁对谁、改成什么。"""
+
+        title = _ACTIONS[action]
+
+        def member(user_id: str, role: str) -> dict[str, Any]:
+            return describe_member(db, scope["scope_id"], user_id, role)
+
+        def shown(person: dict[str, Any]) -> str:
+            return (
+                f"{person['name']}（{person['id']}）"
+                if person["name"]
+                else person["id"]
             )
-            period = db.execute(
-                "SELECT id FROM periods WHERE scope_id=? AND state='current'",
-                (row["scope_id"],),
+
+        if action.startswith("period_reset"):
+            mode = "全部玩法" if spec["mode"] == "all" else _MODES[spec["mode"]]
+            if action == "period_reset_relations":
+                changes = [change("当前关系", before["active_relationships"], 0)]
+                notes = [
+                    f"保留 {before['pending_invites_retained']} 个待处理赠送、每日计数、历史和统计。"
+                ]
+            else:
+                changes = [change("每日计数记录", before["counter_rows"], 0)]
+                notes = ["保留关系、待处理赠送、历史和统计。"]
+            return summarize(
+                f"{title}（{mode}）",
+                scope=scope,
+                changes=changes,
+                notes=[_period_note(db, before["period_id"]), *notes],
+            )
+        if action == "relationship_end":
+            row = db.execute(
+                """SELECT r.owner_id,r.subject_kind,r.subject_id,r.mode,s.name
+                   FROM relationships r JOIN subject_snapshots s ON s.id=r.snapshot_id WHERE r.id=?""",
+                (spec["relationship_id"],),
             ).fetchone()
-            db.execute(
-                "INSERT INTO operation_log(id,scope_id,period_id,mode,kind,actor_id,actor_type,result_code,config_revision,data_json,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    str(uuid.uuid4()),
-                    row["scope_id"],
-                    period["id"] if period else None,
-                    None if spec.get("mode") == "all" else spec.get("mode"),
-                    row["action"],
-                    actor,
-                    "dashboard",
-                    "ADMIN_APPLIED",
-                    config_revision,
-                    details,
-                    row["reason"],
-                    now,
-                ),
+            owner = member(str(row["owner_id"]), "持有者")
+            subject = {
+                "role": "群友" if row["subject_kind"] == "member" else "角色",
+                "id": str(row["subject_id"]),
+                "name": str(row["name"]),
+            }
+            invites = after["invalidated_invites"]
+            return summarize(
+                f"{title}（{_MODES[row['mode']]}）",
+                scope=scope,
+                subjects=[owner, subject],
+                direction=f"{shown(owner)} → {shown(subject)}",
+                changes=[change("关系状态", "进行中", "已结束")],
+                notes=[f"同时作废 {invites} 个待处理赠送。"] if invites else [],
             )
-            db.execute(
-                "INSERT INTO web_admin_dedup(actor_username,endpoint,request_id,request_hash,response_json,created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    actor,
-                    "admin/commit",
-                    request_id,
-                    request_hash,
-                    json.dumps(response, ensure_ascii=False),
-                    now,
-                ),
+        if action == "intimacy_set":
+            source = member(spec["source_id"], "发起方")
+            target = member(spec["target_id"], "对象")
+            return summarize(
+                title,
+                scope=scope,
+                subjects=[source, target],
+                direction=f"{shown(source)} → {shown(target)}",
+                changes=[change("亲密度", before["score"], after["score"])],
+                notes=["亲密度是单向的，反方向的分数不变。"],
             )
-            return response
+        person = member(spec["user_id"], "成员")
+        if action == "activity_set":
+            return summarize(
+                title,
+                scope=scope,
+                subjects=[person],
+                changes=[
+                    change("消息数", before["message_count"], after["message_count"])
+                ],
+                notes=[
+                    f"记录时间：{_local_time(db, scope['scope_id'], spec['observed_second'])}",
+                    *(
+                        [
+                            "改为 0 条会删除这一秒的记录；当天没有其他发言时，活跃天数也会减少。"
+                        ]
+                        if after["message_count"] == 0
+                        else []
+                    ),
+                ],
+            )
+        return summarize(
+            f"{title}（{_MODES[spec['mode']]}）",
+            scope=scope,
+            subjects=[person],
+            changes=[
+                change(_COUNTERS[name], before[name], 0) for name in spec["fields"]
+            ],
+        )
 
     def _normalize_spec(
         self, action: str, payload: Mapping[str, Any]
@@ -396,9 +473,6 @@ class AdminCorrectionService:
         scope_id: int,
         spec: dict[str, Any],
         after: dict[str, Any],
-        actor: str,
-        request_id: str,
-        revision: str,
         now: int,
     ) -> None:
         if action == "period_reset_relations":
@@ -443,6 +517,12 @@ class AdminCorrectionService:
             db.execute(
                 "INSERT INTO intimacy_edges(scope_id,source_id,target_id,score,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(scope_id,source_id,target_id) DO UPDATE SET score=excluded.score,updated_at=excluded.updated_at",
                 (scope_id, spec["source_id"], spec["target_id"], spec["score"], now),
+            )
+        elif action == "activity_set" and spec["message_count"] == 0:
+            # 改成 0 条等于该秒没有发言：删除记录，否则仍会计入活跃天数。
+            db.execute(
+                "DELETE FROM activity_seconds WHERE scope_id=? AND user_id=? AND observed_second=?",
+                (scope_id, spec["user_id"], spec["observed_second"]),
             )
         elif action == "activity_set":
             db.execute(

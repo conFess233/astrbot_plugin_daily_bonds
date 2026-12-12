@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import tempfile
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -19,16 +18,29 @@ except (
     ModuleNotFoundError
 ):  # Keep local image validation usable without the optional downloader runtime.
     aiohttp = None  # type: ignore[assignment]
-from PIL import Image, UnidentifiedImageError
 
 from ...models.errors import StorageError
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from ..storage import SQLiteStorage
-
-_IMAGE_FORMATS = {
-    "PNG": ("png", "image/png"),
-    "JPEG": ("jpg", "image/jpeg"),
-    "WEBP": ("webp", "image/webp"),
-}
+from .ingest import (
+    PROVENANCE_KEYS,
+    CharacterEntry,
+    MediaItem,
+    inspect_image,
+    join_matching_pools,
+    seed_character,
+    seed_pool,
+    store_media,
+    write_baseline,
+)
 
 
 def load_catalog_directory(root: Path) -> dict[str, Any]:
@@ -73,15 +85,6 @@ def load_catalog_directory(root: Path) -> dict[str, Any]:
     }
 
 
-def catalog_source_json(item: dict[str, Any], kind: str) -> str:
-    return json.dumps(
-        {key: value for key, value in item.items() if key != "pool_ids"},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class DownloadReport:
     """一轮素材下载的结果摘要。"""
@@ -123,72 +126,42 @@ class CatalogService:
         ):
             raise StorageError("内置角色清单格式无效。")
         added_characters = 0
-        added_pools = 0
         with self.storage.transaction() as db:
             inserted_pools: set[str] = set()
             for pool in pools:
                 if pool.get("mode") not in {"wife", "husband"}:
                     raise StorageError(f"无效的内置角色池：{pool.get('id')}")
-                result = db.execute(
-                    "INSERT OR IGNORE INTO pools(id,name,mode,builtin,revision) VALUES(?,?,?,1,1)",
-                    (pool["id"], pool["name"], pool["mode"]),
-                )
-                added_pools += max(result.rowcount, 0)
-                if result.rowcount:
+                if seed_pool(db, pool["id"], pool["name"], pool["mode"], builtin=True):
                     inserted_pools.add(pool["id"])
-                self._insert_baseline(db, "pool", pool, now)
+                write_baseline(db, "pool", pool, "bundled", now, overwrite=False)
             for character in characters:
                 self._validate_character(character)
-                provenance = {
-                    key: character.get(key)
-                    for key in (
-                        "game",
-                        "gender_basis",
-                        "source_role_ids",
-                        "release_status",
-                        "material_status",
-                        "source_url",
-                        "verified_on",
-                    )
-                }
-                result = db.execute(
-                    """INSERT OR IGNORE INTO characters(id,name,aliases_json,gender,enabled,revision,provenance_json)
-                       VALUES(?,?,?,?,?,1,?)""",
-                    (
-                        character["id"],
-                        character["name"],
-                        json.dumps(character.get("aliases", []), ensure_ascii=False),
-                        character["gender"],
-                        int(character["enabled"]),
-                        json.dumps(provenance, ensure_ascii=False),
+                inserted = seed_character(
+                    db,
+                    CharacterEntry(
+                        id=character["id"],
+                        name=character["name"],
+                        gender=character["gender"],
+                        enabled=character["enabled"],
+                        aliases=character.get("aliases", []),
+                        provenance={key: character.get(key) for key in PROVENANCE_KEYS},
                     ),
                 )
-                added_characters += max(result.rowcount, 0)
-                self._insert_baseline(db, "character", character, now)
-                for pool_id in character.get("pool_ids", []):
-                    existing_pool = db.execute(
-                        "SELECT mode,deleted_at FROM pools WHERE id=?", (pool_id,)
-                    ).fetchone()
-                    expected_mode = (
-                        "wife"
-                        if character["gender"] == "female"
-                        else "husband"
-                        if character["gender"] == "male"
-                        else None
-                    )
-                    if (
-                        (result.rowcount or pool_id in inserted_pools)
-                        and existing_pool
-                        and existing_pool["deleted_at"] is None
-                        and (
-                            expected_mode is None
-                            or existing_pool["mode"] == expected_mode
-                        )
-                    ):
-                        db.execute(
-                            "INSERT OR IGNORE INTO pool_members(pool_id,character_id) VALUES(?,?)",
-                            (pool_id, character["id"]),
-                        )
+                added_characters += int(inserted)
+                write_baseline(
+                    db, "character", character, "bundled", now, overwrite=False
+                )
+                # 管理员移出过的归属不恢复：只处理新角色，或刚插入的新卡池。
+                join_matching_pools(
+                    db,
+                    character["id"],
+                    character["gender"],
+                    [
+                        pool_id
+                        for pool_id in character.get("pool_ids", [])
+                        if inserted or pool_id in inserted_pools
+                    ],
+                )
             for pack in packs:
                 pack_id, version = pack["pack_id"], pack["pack_version"]
                 db.execute(
@@ -197,11 +170,58 @@ class CatalogService:
                               WHERE catalog_packs.pack_version<>excluded.pack_version""",
                     (pack_id, version, now),
                 )
-        return added_characters, added_pools
+        return added_characters, len(inserted_pools)
+
+    def plan_kinds(self) -> list[PlanKind]:
+        return [
+            PlanKind("catalog.fetch_images", self.prepare_fetch, run=self.fetch_images)
+        ]
+
+    def prepare_fetch(
+        self, _context: PlanContext, _params: Mapping[str, Any]
+    ) -> PlanDraft:
+        """管理员手动补下内置角色缺少的图片；自建角色的图片只能自己上传。"""
+
+        jobs = self._missing_builtin_images(refill=True)
+        if not jobs:
+            raise ValueError(
+                "内置角色的图片都已就绪。仍缺图片的是自建角色或清单没有提供图片的角色，请手动上传。"
+            )
+        size = sum(int(spec["bytes"]) for _character_id, spec in jobs)
+        return PlanDraft(
+            summary=summarize(
+                "补下内置角色图片",
+                changes=[
+                    change("缺少图片的角色", len({job[0] for job in jobs}), 0),
+                    change("待下载图片", len(jobs), 0),
+                ],
+                notes=[f"共约 {size / 1048576:.1f} MB，从图片原始来源下载并核对内容。"],
+            ),
+            data={},
+        )
+
+    async def fetch_images(
+        self, _context: PlanContext, _data: dict[str, Any], _choices: Mapping[str, Any]
+    ) -> PlanOutcome:
+        settings, _ = await asyncio.to_thread(self.storage.get_settings)
+        resources = settings["resources"]
+        report = await self.download_builtin_images(
+            timeout_seconds=resources["http_timeout_seconds"],
+            max_bytes=resources["image_max_bytes"],
+            max_pixels=resources["image_max_pixels"],
+            concurrency=resources["download_concurrency"],
+            refill=True,
+        )
+        result = {"downloaded": report.downloaded, "failed": len(report.unavailable)}
+        return PlanOutcome(
+            result,
+            AuditEntry("fetch_images", "catalog", "builtin", result),
+        )
 
     async def download_builtin_images(
         self,
         *,
+        refill: bool = False,
         timeout_seconds: float,
         max_bytes: int,
         max_pixels: int,
@@ -213,7 +233,7 @@ class CatalogService:
             raise StorageError(
                 "下载内置图片需要安装 requirements.txt 中声明的 aiohttp。"
             )
-        jobs = await asyncio.to_thread(self._missing_builtin_images)
+        jobs = await asyncio.to_thread(self._missing_builtin_images, refill)
         if not jobs:
             return DownloadReport(0, 0, ())
         semaphore = asyncio.Semaphore(max(1, concurrency))
@@ -257,34 +277,49 @@ class CatalogService:
                 failures.append(error)
         return DownloadReport(downloaded, already_present, tuple(failures))
 
-    def _missing_builtin_images(self):
+    def _missing_builtin_images(
+        self, refill: bool = False
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """清单中本地缺少的图片。
+
+        管理员删除的角色、以及编辑过的角色中被移除的图片不再下载；``refill`` 时连同
+        编辑过但已没有任何图片的角色一起补齐。
+        """
+
         manifest = self._load_manifest()
+        with self.storage.read() as db:
+            revisions = {
+                str(row["id"]): int(row["revision"])
+                for row in db.execute(
+                    "SELECT id,revision FROM characters WHERE deleted_at IS NULL"
+                )
+            }
+            linked: dict[str, set[str]] = {}
+            for row in db.execute(
+                "SELECT character_id,media_hash FROM character_images"
+            ):
+                linked.setdefault(str(row["character_id"]), set()).add(
+                    str(row["media_hash"])
+                )
         jobs: list[tuple[str, dict[str, Any]]] = []
         for character in manifest["characters"]:
+            character_id = character["id"]
+            if character_id not in revisions:
+                continue
+            current = linked.get(character_id, set())
+            wanted = revisions[character_id] == 1 or (refill and not current)
             for image in character.get("images", []):
-                if not self._image_is_available(image["sha256"]):
-                    jobs.append((character["id"], image))
+                digest = image["sha256"]
+                if (wanted or digest in current) and not self._image_is_available(
+                    digest
+                ):
+                    jobs.append((character_id, image))
         return jobs
 
     def _load_manifest(self) -> dict[str, Any]:
         if self._manifest is None:
             self._manifest = load_catalog_directory(self.manifest_path)
         return self._manifest
-
-    @staticmethod
-    def _insert_baseline(db: Any, kind: str, item: dict[str, Any], now: int) -> None:
-        source = catalog_source_json(item, kind)
-        db.execute(
-            "INSERT OR IGNORE INTO catalog_sync_baselines(entity_kind,entity_id,source_json,source_sha,commit_sha,updated_at) VALUES(?,?,?,?,?,?)",
-            (
-                kind,
-                item["id"],
-                source,
-                hashlib.sha256(source.encode()).hexdigest(),
-                "bundled",
-                now,
-            ),
-        )
 
     @staticmethod
     def _validate_character(character: dict[str, Any]) -> None:
@@ -335,7 +370,7 @@ class CatalogService:
         if hashlib.sha256(payload).hexdigest() != digest:
             raise StorageError("下载图片的 SHA-256 不匹配。")
         width, height, extension, mime_type = await asyncio.to_thread(
-            _inspect_image, payload, max_pixels
+            inspect_image, payload, max_pixels
         )
         if width != int(spec["width"]) or height != int(spec["height"]):
             raise StorageError(
@@ -343,51 +378,26 @@ class CatalogService:
             )
         if int(spec["bytes"]) != len(payload):
             raise StorageError("下载图片的字节数与核验清单不符。")
-        relative_path = Path("sha256") / f"{digest}.{extension}"
-        target = self.media_root / relative_path
-        await asyncio.to_thread(_atomic_content_write, target, payload)
-        return await asyncio.to_thread(
-            self._record_download,
-            character_id,
-            digest,
-            relative_path,
-            mime_type,
-            len(payload),
-            width,
-            height,
-            final_url,
+        item = MediaItem(
+            digest=digest,
+            extension=extension,
+            mime_type=mime_type,
+            byte_size=len(payload),
+            width=width,
+            height=height,
+            load=lambda: payload,
+            source_url=final_url,
         )
+        await asyncio.to_thread(self._record_download, character_id, item)
+        return True
 
-    def _record_download(
-        self,
-        character_id,
-        digest,
-        relative_path,
-        mime_type,
-        byte_size,
-        width,
-        height,
-        final_url,
-    ):
+    def _record_download(self, character_id: str, item: MediaItem) -> None:
         with self.storage.transaction() as db:
-            db.execute(
-                """INSERT OR IGNORE INTO media_blobs(hash,relative_path,mime_type,byte_size,width,height,source_url,verified_at)
-                   VALUES(?,?,?,?,?,?,?,unixepoch())""",
-                (
-                    digest,
-                    relative_path.as_posix(),
-                    mime_type,
-                    byte_size,
-                    width,
-                    height,
-                    final_url,
-                ),
-            )
+            store_media(db, self.media_root, item, int(time.time()))
             db.execute(
                 "INSERT OR IGNORE INTO character_images(character_id,media_hash,ordinal) VALUES(?,?,0)",
-                (character_id, digest),
+                (character_id, item.digest),
             )
-        return True
 
 
 async def _fetch_limited(
@@ -429,62 +439,3 @@ def _validate_image_url(url: str) -> str:
     if urlparse(url).scheme != "https":
         raise ValueError("图片 URL 必须使用 HTTPS。")
     return url
-
-
-def _inspect_image(payload: bytes, max_pixels: int) -> tuple[int, int, str, str]:
-    try:
-        with Image.open(BytesIO(payload)) as image:
-            width, height = image.size
-            image_format = image.format
-            if width < 1 or height < 1 or width * height > max_pixels:
-                raise StorageError("图片像素数超过配置上限。")
-            image.verify()
-        if image_format not in _IMAGE_FORMATS:
-            raise StorageError("只接受 PNG、JPEG 或 WebP 图片。")
-        extension, mime_type = _IMAGE_FORMATS[image_format]
-        return width, height, extension, mime_type
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
-        raise StorageError(f"图片解码失败：{exc}") from exc
-
-
-def inspect_uploaded_image(
-    payload: bytes, max_pixels: int
-) -> tuple[int, int, str, str]:
-    """校验管理员上传的图片；格式或内容问题是输入错误，转为可直接展示的说明。"""
-
-    try:
-        return _inspect_image(payload, max_pixels)
-    except StorageError as exc:
-        message = str(exc)
-        if message.startswith("图片解码失败"):
-            message = "无法读取图片内容：文件可能已损坏，或不是 PNG、JPEG、WebP 图片。"
-        elif message.startswith("只接受"):
-            message = "只接受 PNG、JPEG 或 WebP 图片，请转换格式后再上传。"
-        elif message.startswith("图片像素数"):
-            message = "图片分辨率过大，请缩小后再上传。"
-        raise ValueError(message) from exc
-
-
-def _atomic_content_write(target: Path, payload: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        return
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".media-", dir=target.parent
-    )
-    try:
-        with os.fdopen(file_descriptor, "wb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        try:
-            os.link(temporary_name, target)
-        except FileExistsError:
-            pass
-        except OSError:
-            if not target.exists():
-                os.replace(temporary_name, target)
-                temporary_name = ""
-    finally:
-        if temporary_name and os.path.exists(temporary_name):
-            os.unlink(temporary_name)

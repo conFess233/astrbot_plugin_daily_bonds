@@ -396,9 +396,12 @@ class SentimentService:
                 "SELECT id FROM periods WHERE scope_id=? AND state='current'",
                 (scope_id,),
             ).fetchone()
-            if period is None or db.execute(
-                "SELECT 1 FROM operation_log WHERE id=?", (batch_id,)
-            ).fetchone():
+            if (
+                period is None
+                or db.execute(
+                    "SELECT 1 FROM operation_log WHERE id=?", (batch_id,)
+                ).fetchone()
+            ):
                 return
             db.execute(
                 """INSERT INTO operation_log(id,scope_id,period_id,mode,kind,actor_id,actor_type,

@@ -2,39 +2,26 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from typing import Any
 
 from ..models.scope import Scope
 
 
-def _same_group(entry: Any, scope: Scope) -> bool:
+def _same_group(entry: Mapping[str, str], scope: Scope) -> bool:
     """名单项按机器人号与群号匹配；平台适配器改名不影响已登记的群。"""
 
-    try:
-        value = json.loads(str(entry))
-    except ValueError:
-        return False
-    return (
-        isinstance(value, list)
-        and len(value) == 3
-        and [str(value[1]), str(value[2])] == [scope.self_id, scope.group_id]
-    )
+    return entry["self_id"] == scope.self_id and entry["group_id"] == scope.group_id
 
 
 class AccessService:
     """统一执行宿主总开关之外的插件群/用户准入规则。"""
 
     @staticmethod
-    def group_key(scope: Scope) -> str:
-        """使用无歧义的 JSON 三元组标识完整群作用域。"""
+    def group_entry(scope: Scope) -> dict[str, str]:
+        """群名单里标识一个群的条目。"""
 
-        return json.dumps(
-            [scope.platform_id, scope.self_id, scope.group_id],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        return {"self_id": scope.self_id, "group_id": scope.group_id}
 
     def group_allowed(self, config: Mapping[str, Any], scope: Scope) -> bool:
         if not config["enabled"]:

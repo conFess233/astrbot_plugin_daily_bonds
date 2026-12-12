@@ -81,8 +81,14 @@ class GiftMixin(GameplayBase):
             relationship = self._choose_owned(
                 sender_relations, relationship_id, subject_id
             )
-            if relationship is None:
-                if self._locked_relationship(
+            # 对象已不参与娶群友：保留到重置，不再转给别人。
+            kept_private = (
+                relationship is not None
+                and mode == "member"
+                and str(relationship["subject_id"]) in self._opted_out(db, scope_id)
+            )
+            if relationship is None or kept_private:
+                if kept_private or self._locked_relationship(
                     db,
                     scope_id,
                     period_id,

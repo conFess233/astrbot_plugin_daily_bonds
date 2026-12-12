@@ -13,6 +13,7 @@ from .message_templates import (
     IMAGE_TOKEN,
     render_message,
 )
+from .preferences import DEFAULT
 from .statistics import StatisticsService
 from .storage import SQLiteStorage
 
@@ -56,11 +57,18 @@ class ListingHandler:
         if not intimacy and not force and not config["statistics"]["activity_enabled"]:
             return render_message(config, "errors", "activity_disabled")
         names = self.replies.member_names(values["scope_id"])
+        # 选择不上榜的人不进入全群排行；自己的亲密度榜照常显示与他们的分数。
+        listed = {
+            user_id
+            for user_id in values["eligible"]
+            if values["preferences"].get(user_id, DEFAULT).show_rank
+        }
         # 亲密度排行展示全群（双向合并），我的亲密度排行只列出触发者给群友的分值。
         global_directed = action == "rank_intimacy"
         if intimacy:
             rows = self.statistics.intimacy_rows(
-                values["scope_id"], eligible_user_ids=values["eligible"]
+                values["scope_id"],
+                eligible_user_ids=listed if global_directed else values["eligible"],
             )
             ranked = [
                 (str(row["source_id"]), str(row["target_id"]), int(row["score"]), 0)
@@ -76,7 +84,7 @@ class ListingHandler:
             )
         elif force:
             rows = self.statistics.force_rows(
-                values["scope_id"], eligible_user_ids=values["eligible"]
+                values["scope_id"], eligible_user_ids=listed
             )
             ranked = [
                 (row["user_id"], "", row["times"], row["successes"]) for row in rows
@@ -94,7 +102,7 @@ class ListingHandler:
                 now=values["now"],
                 window_days=config["statistics"]["activity_window_days"],
                 timezone=config["reset"]["timezone"],
-                eligible_user_ids=values["eligible"],
+                eligible_user_ids=listed,
             )
             ranked = [
                 (row["user_id"], "", row["messages"], row["active_days"])
@@ -149,9 +157,7 @@ class ListingHandler:
         if personal:
             ids.add(values["actor_id"])
         group_id = (
-            values.get("group_id", "")
-            if key in {"rank_activity", "rank_force"}
-            else ""
+            values.get("group_id", "") if key in {"rank_activity", "rank_force"} else ""
         )
         avatars = await self.replies.avatars(
             list(ids), config, group_ids=[group_id] if group_id else ()

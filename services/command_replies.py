@@ -14,7 +14,7 @@ from astrbot.api import logger
 
 from .avatar_cache import AvatarCache
 from .cards import CardRow, CardService, data_uri, render_mode
-from .message_merge import MESSAGE_ALIASES, SYSTEM_MESSAGES
+from .message_aliases import MESSAGE_ALIASES, SYSTEM_MESSAGES
 from .message_templates import (
     IMAGE_TOKEN,
     MESSAGE_CONTEXT,

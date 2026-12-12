@@ -8,9 +8,8 @@ from __future__ import annotations
 
 from collections import Counter
 from functools import lru_cache
-from typing import Any
 
-from .message_merge import MESSAGE_ALIASES
+from .message_aliases import MESSAGE_ALIASES
 from .settings import default_config
 from .storage import SQLiteStorage
 
@@ -67,7 +66,3 @@ def message_usage(
         if path is not None:
             counts[f"messages.{path}"] += int(row["total"])
     return dict(counts)
-
-
-def message_defaults() -> dict[str, Any]:
-    return default_config()["messages"]

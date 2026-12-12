@@ -24,6 +24,7 @@ from .avatar_cache import AvatarCache
 from .cards import CardService, RenderHtml
 from .command_actions import ActionHandler
 from .command_features import FeatureHandler
+from .command_guide import GuideHandler
 from .command_listing import ListingHandler
 from .command_parser import parse_command
 from .command_replies import ReplyBuilder, RuntimeReply
@@ -37,14 +38,31 @@ from .message_templates import (
     render_message,
     set_message_values,
 )
-from .onebot import OneBotAdapter, mentioned_user_ids, replied_user_id
+from .onebot import (
+    DEFAULT_GROUP_NAME,
+    OneBotAdapter,
+    mentioned_user_ids,
+    replied_user_id,
+)
+from .pause import ServicePause
+from .preferences import DEFAULT as DEFAULT_PREFERENCE
+from .preferences import OPTIONS, Preference, PreferenceService
 from .sentiment import SentimentService
 from .statistics import StatisticsService, event_key_for
 from .storage import SQLiteStorage
 
 # 不属于单一玩法的查询指令：不受玩法开关限制。
 GENERAL_ACTIONS = frozenset(
-    {"my_status", "help", "my_collection", "character_info", "group_stats"}
+    {
+        "my_status",
+        "help",
+        "my_collection",
+        "character_info",
+        "group_stats",
+        "character_list",
+        "group_rules",
+        "my_settings",
+    }
 )
 # 玩法关闭后仍可查询，并能结束已有关系与邀请。
 MODE_CLOSED_ALLOWED = frozenset(
@@ -67,6 +85,8 @@ MODE_CLOSED_ALLOWED = frozenset(
         *GENERAL_ACTIONS,
     }
 )
+# 自己关闭“娶群友”后不能再使用的指令；列表、离婚与回应邀请仍可用。
+_MEMBER_PLAY = frozenset({"draw_member", "steal_member", "force_member", "gift_member"})
 # 回应邀请与管理员设置不受通用冷却限制。
 COOLDOWN_EXEMPT = frozenset({"gift_accept", "gift_reject", "gift_cancel", "set_wife"})
 
@@ -88,6 +108,9 @@ class _ActionContext:
 
 class CommandRuntime:
     """为每条群消息建立配置、成员、统计和玩法上下文。"""
+
+    # 由插件入口注入；恢复备份期间暂停处理。
+    pause: ServicePause | None = None
 
     def __init__(
         self,
@@ -112,6 +135,7 @@ class CommandRuntime:
         self.statistics = statistics
         self.cards = CardService(render_html)
         self.status = StatusService(storage)
+        self.preferences = PreferenceService(storage)
         self.avatar_cache = AvatarCache(storage.database_path.parent / "avatars")
         # 回复、列表、个人查询与关系操作各自持有所需服务，跨组件调用经由属性。
         self.replies = ReplyBuilder(storage, self.cards, self.avatar_cache)
@@ -121,12 +145,21 @@ class CommandRuntime:
             storage, statistics, self.cards, self.avatar_cache, self.replies
         )
         self.features = FeatureHandler(storage, self.status, self.cards, self.replies)
+        self.guide = GuideHandler(self.status, self.preferences, self.features)
         self.actions = ActionHandler(
-            storage, gameplay, self.status, self.replies, self.listing, self.features
+            storage,
+            gameplay,
+            self.status,
+            self.replies,
+            self.listing,
+            self.features,
+            self.guide,
         )
         self._eligibility: dict[int, tuple[str, frozenset[str]]] = {}
         # 作用域编号与会话标识在运行期很少变化，避免每条消息都写库。
         self._scope_ids: dict[Scope, tuple[int, str]] = {}
+        # 已写入数据库的群名，供管理页显示。
+        self._saved_group_names: dict[int, str] = {}
         # 成员快照在缓存期内是同一个对象；配合设置修订号复用名称表与准入集合，
         # 大群每条消息不必重新遍历全部成员。
         self._member_views: dict[
@@ -137,6 +170,8 @@ class CommandRuntime:
     async def handle_group_message(self, event: Any) -> str | RuntimeReply | None:
         token = MESSAGE_CONTEXT.set({})
         try:
+            if self.pause is not None and self.pause.active:
+                return await self._paused_reply(event)
             return await self._handle_group_message(event)
         finally:
             MESSAGE_CONTEXT.reset(token)
@@ -184,19 +219,36 @@ class CommandRuntime:
             )
             self._scope_ids[scope] = (scope_id, umo)
         set_message_values(scope_id=scope_id)
+        await self._remember_group_name(scope, scope_id, raw_event.raw)
         loaded = await asyncio.to_thread(self._load_scope_state, scope, scope_id, now)
         if loaded is None:
             return None
         global_config, global_revision, config, local_revision, period = loaded
 
         bot_ids = self.access.bot_ids(config, scope.self_id)
-        members = await self.adapter.group_members(
-            scope,
-            scope_id,
-            ttl_seconds=config["members"]["cache_ttl_seconds"],
-            bot_ids=bot_ids,
-            now=now,
+        # 先识别指令：成员列表不可用时，仍能判断这条消息是否需要回应。
+        command, syntax_error = (
+            (None, None)
+            if raw_event.post_type == "notice"
+            else self._parse(
+                raw_event.segments, config, bot_ids, replied_user_id(event)
+            )
         )
+        try:
+            members = await self.adapter.group_members(
+                scope,
+                scope_id,
+                ttl_seconds=config["members"]["cache_ttl_seconds"],
+                bot_ids=bot_ids,
+                now=now,
+            )
+        except StorageError:
+            logger.warning(
+                "今日姻缘：群 %s 成员列表不可用。", scope.group_id, exc_info=True
+            )
+            return await self._members_unavailable(
+                event, raw_event.sender_id, command, syntax_error, config, bot_ids
+            )
         names, eligible = self._member_view(
             scope_id, members, config, (global_revision, local_revision)
         )
@@ -242,39 +294,6 @@ class CommandRuntime:
                 now=raw_event.observed_at,
             )
             return None
-        prefixes = list(config["commands"]["extra_prefixes"])
-        if config["commands"]["allow_host_prefix"]:
-            try:
-                host_prefix = self.context.get_config().get("wake_prefix", [])
-            except Exception:  # noqa: BLE001 - 宿主接口边界：失败时跳过或降级
-                logger.warning(
-                    "今日姻缘：读取宿主命令前缀失败，使用裸关键词。", exc_info=True
-                )
-                host_prefix = []
-            if isinstance(host_prefix, str) and host_prefix:
-                prefixes.append(host_prefix)
-            elif isinstance(host_prefix, (list, tuple)):
-                prefixes.extend(
-                    prefix
-                    for prefix in host_prefix
-                    if isinstance(prefix, str) and prefix
-                )
-        syntax_error: CommandSyntaxError | None = None
-        command = None
-        try:
-            command = parse_command(
-                raw_event.segments,
-                config["commands"]["keywords"],
-                bot_ids=bot_ids,
-                prefixes=prefixes,
-                allow_bare=config["commands"]["allow_bare"],
-                allow_leading_bot_mention=config["commands"][
-                    "allow_leading_bot_mention"
-                ],
-                allow_prefix=True,
-            )
-        except CommandSyntaxError as exc:
-            syntax_error = exc
         stats_enabled = bool(
             config["statistics"]["intimacy_enabled"]
             or config["statistics"]["activity_enabled"]
@@ -356,6 +375,20 @@ class CommandRuntime:
         mode_config = config["modes"][mode]
         if not mode_config["enabled"] and command.action not in MODE_CLOSED_ALLOWED:
             return render_message(config, "errors", "mode_closed")
+        preferences = await asyncio.to_thread(self.preferences.load, scope_id)
+        closed = _closed_by_self(
+            command.action, preferences.get(raw_event.sender_id, DEFAULT_PREFERENCE)
+        )
+        if closed is not None:
+            label = OPTIONS[closed][0]
+            keyword = config["commands"]["keywords"]["my_settings"][0]
+            return render_message(
+                config,
+                "errors",
+                "opted_out",
+                feature=label,
+                setting_command=f"{keyword} {label} 开",
+            )
 
         cooldown_seconds = config["commands"]["cooldown_seconds"]
         cooldown_claimed = bool(
@@ -408,7 +441,13 @@ class CommandRuntime:
                     group_id=scope.group_id,
                     group_name=await self.adapter.group_name(scope)
                     if command.action
-                    in {"rank_intimacy", "rank_activity", "rank_force", "group_stats"}
+                    in {
+                        "rank_intimacy",
+                        "rank_activity",
+                        "rank_force",
+                        "group_stats",
+                        "group_rules",
+                    }
                     else "",
                     config=config,
                     revision=revision,
@@ -416,6 +455,7 @@ class CommandRuntime:
                     payload_hash=payload_hash,
                     now=raw_event.observed_at,
                     eligible=eligible,
+                    preferences=preferences,
                 )
         except (StorageError, ValueError) as exc:
             reply = render_message(config, "errors", "operation_error", detail=str(exc))
@@ -604,7 +644,127 @@ class CommandRuntime:
         self.adapter.invalidate_all_members()
         self._eligibility.clear()
         self._scope_ids.clear()
+        self._saved_group_names.clear()
         self._member_views.clear()
+
+    def _parse(
+        self,
+        segments: Any,
+        config: Mapping[str, Any],
+        bot_ids: set[str],
+        replied_id: str | None = None,
+    ) -> tuple[Any, CommandSyntaxError | None]:
+        """按本群关键词与前缀识别指令；普通聊天返回 (None, None)。"""
+
+        prefixes = list(config["commands"]["extra_prefixes"])
+        if config["commands"]["allow_host_prefix"]:
+            try:
+                host_prefix = self.context.get_config().get("wake_prefix", [])
+            except Exception:  # noqa: BLE001 - 宿主接口边界：失败时跳过或降级
+                logger.warning(
+                    "今日姻缘：读取宿主命令前缀失败，使用裸关键词。", exc_info=True
+                )
+                host_prefix = []
+            if isinstance(host_prefix, str) and host_prefix:
+                prefixes.append(host_prefix)
+            elif isinstance(host_prefix, (list, tuple)):
+                prefixes.extend(
+                    prefix
+                    for prefix in host_prefix
+                    if isinstance(prefix, str) and prefix
+                )
+        syntax_error: CommandSyntaxError | None = None
+        command = None
+        try:
+            command = parse_command(
+                segments,
+                config["commands"]["keywords"],
+                bot_ids=bot_ids,
+                prefixes=prefixes,
+                allow_bare=config["commands"]["allow_bare"],
+                allow_leading_bot_mention=config["commands"][
+                    "allow_leading_bot_mention"
+                ],
+                allow_prefix=True,
+                replied_id=replied_id,
+            )
+        except CommandSyntaxError as exc:
+            syntax_error = exc
+        return command, syntax_error
+
+    async def _paused_reply(self, event: Any) -> str | None:
+        """维护期间不写入任何数据：普通消息忽略，指令得到一句说明。"""
+
+        if not str(getattr(event, "get_group_id", lambda: "")() or ""):
+            return None
+        scope = self.adapter.scope(event)
+        raw_event = self.adapter.raw_group_event(event, int(time.time()))
+        if raw_event.post_type != "message":
+            return None
+
+        def load() -> dict[str, Any] | None:
+            scope_id = self.storage.get_scope_id(scope)
+            if scope_id is None or not self.access.group_allowed(
+                self.storage.get_settings()[0], scope
+            ):
+                return None
+            config, _revision = self.storage.get_settings(scope_id)
+            return config if config["enabled"] else None
+
+        config = await asyncio.to_thread(load)
+        if config is None:
+            return None
+        bot_ids = self.access.bot_ids(config, scope.self_id)
+        command, _error = self._parse(raw_event.segments, config, bot_ids)
+        if command is None or raw_event.sender_id in bot_ids:
+            return None
+        event.should_call_llm(True)
+        return render_message(config, "errors", "paused")
+
+    async def _members_unavailable(
+        self,
+        event: Any,
+        sender_id: str,
+        command: Any,
+        syntax_error: CommandSyntaxError | None,
+        config: Mapping[str, Any],
+        bot_ids: set[str],
+    ) -> str | RuntimeReply | None:
+        """成员列表拿不到时不计统计、不做资格对账；只给指令一个明确答复。"""
+
+        if command is None and syntax_error is None:
+            return None
+        if sender_id in bot_ids or not self.access.user_allowed(config, sender_id):
+            return None
+        event.should_call_llm(True)
+        if syntax_error is not None:
+            return render_message(
+                config, "errors", "syntax_error", detail=str(syntax_error)
+            )
+        if command.action == "help":
+            # 帮助只依赖本群配置，不需要成员名单。
+            set_message_values(render=config["render"])
+            return await self.features.help({"config": config})
+        return render_message(config, "errors", "members_unavailable")
+
+    async def _remember_group_name(
+        self, scope: Scope, scope_id: int, raw: Mapping[str, Any]
+    ) -> None:
+        """群名变化时写入数据库。事件里没有群名的实现，每次启动只主动查询一次。"""
+
+        saved = self._saved_group_names.get(scope_id)
+        name = str(raw.get("group_name") or "").strip()
+        if not name:
+            if saved is not None:
+                return
+            name = await self.adapter.group_name(scope)
+            if name == DEFAULT_GROUP_NAME:
+                name = ""
+        if name == saved:
+            return
+        self._saved_group_names[scope_id] = name
+        if name:
+            await asyncio.to_thread(self.storage.save_group_name, scope_id, name)
 
     def _load_scope_state(
         self, scope: Scope, scope_id: int, now: int
@@ -796,6 +956,16 @@ def _action_mode(action: str) -> str | None:
         *GENERAL_ACTIONS,
     }:
         return "wife"
+    return None
+
+
+def _closed_by_self(action: str, preference: Preference) -> str | None:
+    """指令因触发者自己的设置而不可用时，返回对应的设置项。"""
+
+    if action in _MEMBER_PLAY and not preference.join_member:
+        return "join_member"
+    if action == "force_member" and not preference.allow_force:
+        return "allow_force"
     return None
 
 
