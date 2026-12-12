@@ -7,7 +7,9 @@ import json
 import sqlite3
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..models.errors import StorageError
 from .plans import (
@@ -42,6 +44,49 @@ _ACTIONS = {
 }
 
 
+def _require_members(
+    db: sqlite3.Connection, scope_id: int, spec: Mapping[str, Any]
+) -> None:
+    """QQ 号必须在本群出现过（含已退群的成员），避免输错号码后写入无主数据。"""
+
+    for key in ("user_id", "source_id", "target_id"):
+        user_id = spec.get(key)
+        if user_id is None:
+            continue
+        known = db.execute(
+            """SELECT 1 FROM members WHERE scope_id=:scope AND user_id=:user
+               UNION ALL SELECT 1 FROM daily_counters WHERE scope_id=:scope AND user_id=:user
+               UNION ALL SELECT 1 FROM intimacy_edges WHERE scope_id=:scope AND (source_id=:user OR target_id=:user)
+               UNION ALL SELECT 1 FROM activity_seconds WHERE scope_id=:scope AND user_id=:user
+               LIMIT 1""",
+            {"scope": scope_id, "user": user_id},
+        ).fetchone()
+        if known is None:
+            raise ValueError(f"本群没有 QQ 号为 {user_id} 的成员记录，请核对号码。")
+
+
+def _period_note(db: sqlite3.Connection, period_id: str) -> str:
+    row = db.execute(
+        "SELECT starts_at,ends_at,timezone FROM periods WHERE id=?", (period_id,)
+    ).fetchone()
+    start, end = (
+        datetime.fromtimestamp(int(row[key]), ZoneInfo(row["timezone"])).strftime(
+            "%m-%d %H:%M"
+        )
+        for key in ("starts_at", "ends_at")
+    )
+    return f"当前周期：{start} 至 {end}"
+
+
+def _local_time(db: sqlite3.Connection, scope_id: int, second: int) -> str:
+    row = db.execute(
+        "SELECT timezone FROM periods WHERE scope_id=? ORDER BY sequence DESC LIMIT 1",
+        (scope_id,),
+    ).fetchone()
+    zone = ZoneInfo(row["timezone"] if row else "Asia/Shanghai")
+    return datetime.fromtimestamp(second, zone).strftime("%Y-%m-%d %H:%M:%S")
+
+
 class AdminCorrectionService:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
@@ -60,13 +105,14 @@ class AdminCorrectionService:
         spec = self._normalize_spec(action, payload)
         if action.startswith("period_reset") and not payload.get("reason"):
             reason = (
-                f"管理员{_ACTIONS[action]}：群作用域 {scope_id}，玩法 {spec['mode']}"
+                f"管理员{_ACTIONS[action]}（{_MODES.get(spec['mode'], '全部玩法')}）"
             )
         else:
             reason = self._text(payload.get("reason"), "纠错理由", 500)
         config_revision = self._config_revision(scope_id)
         with self.storage.read() as db:
             scope = describe_scope(db, scope_id)
+            _require_members(db, scope_id, spec)
             target, before, after = self._capture(
                 db, scope_id, action, spec, reason, context.now
             )
@@ -111,7 +157,7 @@ class AdminCorrectionService:
         if target != data["target"] or before != data["before"]:
             raise StorageError("目标数据已变化，请重新生成计划。")
         self._apply(db, action, scope_id, spec, after, context.now)
-        details = {"before": before, "after": after}
+        details = {"spec": spec, "before": before, "after": after}
         period = db.execute(
             "SELECT id FROM periods WHERE scope_id=? AND state='current'", (scope_id,)
         ).fetchone()
@@ -180,7 +226,7 @@ class AdminCorrectionService:
                 f"{title}（{mode}）",
                 scope=scope,
                 changes=changes,
-                notes=[f"当前周期：{before['period_id']}", *notes],
+                notes=[_period_note(db, before["period_id"]), *notes],
             )
         if action == "relationship_end":
             row = db.execute(
@@ -223,7 +269,16 @@ class AdminCorrectionService:
                 changes=[
                     change("消息数", before["message_count"], after["message_count"])
                 ],
-                notes=[f"记录时间（秒）：{spec['observed_second']}"],
+                notes=[
+                    f"记录时间：{_local_time(db, scope['scope_id'], spec['observed_second'])}",
+                    *(
+                        [
+                            "改为 0 条会删除这一秒的记录；当天没有其他发言时，活跃天数也会减少。"
+                        ]
+                        if after["message_count"] == 0
+                        else []
+                    ),
+                ],
             )
         return summarize(
             f"{title}（{_MODES[spec['mode']]}）",

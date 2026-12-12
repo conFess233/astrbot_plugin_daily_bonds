@@ -182,6 +182,13 @@ class SQLiteStorage:
             )
             return existing
 
+    def save_group_name(self, scope_id: int, name: str) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE scopes SET group_name=? WHERE id=? AND group_name<>?",
+                (name[:100], scope_id, name[:100]),
+            )
+
     def get_scope_id(self, scope: Scope) -> int | None:
         with self._lock:
             return _scope_by_account(self._connection(), scope.self_id, scope.group_id)

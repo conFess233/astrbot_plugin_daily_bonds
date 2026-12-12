@@ -55,6 +55,9 @@ class StatusService:
                     )
                     relationships.append(
                         {
+                            "id": str(row["id"]),
+                            "subject_id": str(row["subject_id"]),
+                            "subject_kind": str(row["subject_kind"]),
                             "name": name,
                             "source": _source_key(row),
                             "source_owner_id": str(row["source_owner_id"] or ""),

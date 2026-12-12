@@ -12,6 +12,7 @@ from .catalog.importer import CatalogImportService
 from .catalog.sync import CatalogSyncService
 from .config_admin import ConfigAdminService
 from .maintenance import MaintenanceService
+from .member_detail import MemberDetailService
 from .migration import MigrationService
 from .plans import PlanService
 from .storage import SQLiteStorage
@@ -52,6 +53,7 @@ class WebManager:
         self.config_saved: Any = None
 
         self.queries = AdminQueryService(storage)
+        self.members = MemberDetailService(storage)
         self.catalog = CatalogAdminService(storage, data_root / "media")
         self.batch_images = BatchImagesService(storage, data_root)
         self.config = ConfigAdminService(storage, lambda: self.llm)

@@ -1,90 +1,72 @@
-"""群与群成员的查询：群列表、今日状态、配额、关系、亲密度、活跃度与赠送邀请。"""
+"""群与群成员的查询：群列表、成员查找与详情、关系、亲密度、活跃度与赠送邀请。"""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
 
 from astrbot.api.web import request
 
-from ..game_status import StatusService
 from .base import Resource, Route, endpoint
 
 
 class ScopeRoutes(Resource):
     def routes(self) -> list[Route]:
-        return [("scopes", self.list, "GET", "List known bot and group scopes")]
+        return [("scopes", self.list, "GET", "Search known groups")]
 
     @endpoint
     async def list(self):
-        return await asyncio.to_thread(self._list)
-
-    def _list(self) -> Any:
-        with self.storage.read() as db:
-            rows = db.execute(
-                "SELECT id,platform_id,self_id,group_id,created_at FROM scopes WHERE merged_into IS NULL ORDER BY platform_id,self_id,group_id LIMIT 500"
-            ).fetchall()
-        return [dict(row) for row in rows]
+        return await asyncio.to_thread(
+            self.app.queries.scopes,
+            query=self.query_text("q") or "",
+            scope_id=await self.query_scope(),
+            **self.page(),
+        )
 
 
 class MemberRoutes(Resource):
     def routes(self) -> list[Route]:
         return [
-            ("members/status", self.status, "GET", "Read a member's daily status"),
-            ("members/quota", self.quota, "GET", "Read a member's daily quota"),
+            ("members", self.list, "GET", "Search group members"),
+            ("members/detail", self.detail, "GET", "Read a member's current state"),
+            ("members/activity-day", self.activity_day, "GET", "Activity of one day"),
             ("members/relationships", self.relationships, "GET", "List relationships"),
             ("members/intimacy", self.intimacy, "GET", "List directed intimacy scores"),
             ("members/activity", self.activity, "GET", "List activity in a window"),
             ("members/invites", self.invites, "GET", "List gift invitations"),
         ]
 
-    @endpoint
-    async def status(self):
-        scope_id = await self.required_scope()
+    def _user(self) -> str:
         user_id = (self.query_text("user_id") or "").strip()
         if not user_id.isdecimal():
             raise ValueError("请填写 QQ 号。")
-        return await asyncio.to_thread(self._status, scope_id, user_id)
-
-    def _status(self, scope_id: int, user_id: str) -> dict[str, Any]:
-        with self.storage.read() as db:
-            period = db.execute(
-                "SELECT * FROM periods WHERE scope_id=? AND state='current'",
-                (scope_id,),
-            ).fetchone()
-            members = {
-                str(row["user_id"]): str(row["card"] or row["nickname"] or "群友")
-                for row in db.execute(
-                    "SELECT user_id,nickname,card FROM members WHERE scope_id=?",
-                    (scope_id,),
-                )
-            }
-        if period is None:
-            raise ValueError("该群还没有当前周期，等群内有新消息后再查询。")
-        config, _revision = self.storage.get_settings(scope_id)
-        status = StatusService(self.storage).collect(
-            scope_id=scope_id,
-            period=dict(period),
-            user_id=user_id,
-            config=config,
-            member_names=members,
-            now=int(time.time()),
-        )
-        return {"name": members.get(user_id, "群友"), **status}
+        return user_id
 
     @endpoint
-    async def quota(self):
-        scope_id = await self.required_scope()
-        user_id = self.query_text("user_id")
-        if user_id is None:
-            raise ValueError("请填写用户 ID。")
+    async def list(self):
         return await asyncio.to_thread(
-            self.app.queries.quota,
-            scope_id,
-            self.query_text("mode", 16) or "wife",
-            user_id,
-            period_id=self.query_text("period_id"),
+            self.app.queries.members,
+            await self.required_scope(),
+            query=self.query_text("q") or "",
+            **self.page(),
+        )
+
+    @endpoint
+    async def detail(self):
+        return await asyncio.to_thread(
+            self.app.members.detail,
+            await self.required_scope(),
+            self._user(),
+            int(time.time()),
+        )
+
+    @endpoint
+    async def activity_day(self):
+        return await asyncio.to_thread(
+            self.app.members.activity_day,
+            await self.required_scope(),
+            self._user(),
+            self.query_text("date", 10) or "",
         )
 
     @endpoint
@@ -103,7 +85,7 @@ class MemberRoutes(Resource):
         return await asyncio.to_thread(
             self.app.queries.intimacy,
             await self.required_scope(),
-            source_id=self.query_text("source_id"),
+            user_id=self.query_text("user_id"),
             **self.page(),
         )
 

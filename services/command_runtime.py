@@ -37,7 +37,12 @@ from .message_templates import (
     render_message,
     set_message_values,
 )
-from .onebot import OneBotAdapter, mentioned_user_ids, replied_user_id
+from .onebot import (
+    DEFAULT_GROUP_NAME,
+    OneBotAdapter,
+    mentioned_user_ids,
+    replied_user_id,
+)
 from .sentiment import SentimentService
 from .statistics import StatisticsService, event_key_for
 from .storage import SQLiteStorage
@@ -127,6 +132,8 @@ class CommandRuntime:
         self._eligibility: dict[int, tuple[str, frozenset[str]]] = {}
         # 作用域编号与会话标识在运行期很少变化，避免每条消息都写库。
         self._scope_ids: dict[Scope, tuple[int, str]] = {}
+        # 已写入数据库的群名，供管理页显示。
+        self._saved_group_names: dict[int, str] = {}
         # 成员快照在缓存期内是同一个对象；配合设置修订号复用名称表与准入集合，
         # 大群每条消息不必重新遍历全部成员。
         self._member_views: dict[
@@ -184,6 +191,7 @@ class CommandRuntime:
             )
             self._scope_ids[scope] = (scope_id, umo)
         set_message_values(scope_id=scope_id)
+        await self._remember_group_name(scope, scope_id, raw_event.raw)
         loaded = await asyncio.to_thread(self._load_scope_state, scope, scope_id, now)
         if loaded is None:
             return None
@@ -585,6 +593,7 @@ class CommandRuntime:
         self.adapter.invalidate_all_members()
         self._eligibility.clear()
         self._scope_ids.clear()
+        self._saved_group_names.clear()
         self._member_views.clear()
 
     def _parse(
@@ -652,6 +661,25 @@ class CommandRuntime:
             set_message_values(render=config["render"])
             return await self.features.help({"config": config})
         return render_message(config, "errors", "members_unavailable")
+
+    async def _remember_group_name(
+        self, scope: Scope, scope_id: int, raw: Mapping[str, Any]
+    ) -> None:
+        """群名变化时写入数据库。事件里没有群名的实现，每次启动只主动查询一次。"""
+
+        saved = self._saved_group_names.get(scope_id)
+        name = str(raw.get("group_name") or "").strip()
+        if not name:
+            if saved is not None:
+                return
+            name = await self.adapter.group_name(scope)
+            if name == DEFAULT_GROUP_NAME:
+                name = ""
+        if name == saved:
+            return
+        self._saved_group_names[scope_id] = name
+        if name:
+            await asyncio.to_thread(self.storage.save_group_name, scope_id, name)
 
     def _load_scope_state(
         self, scope: Scope, scope_id: int, now: int

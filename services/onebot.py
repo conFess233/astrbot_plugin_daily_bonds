@@ -20,6 +20,7 @@ MEMBER_RETRY_SECONDS = 30
 # 冷启动拉取失败时可沿用的数据库成员名单最长年龄。
 MEMBER_PERSISTED_GRACE_SECONDS = 7 * 86400
 # 群名缓存时长：改名后最迟这么久在排行标题中生效。
+DEFAULT_GROUP_NAME = "本群"
 GROUP_NAME_TTL_SECONDS = 600
 
 
@@ -116,12 +117,12 @@ class OneBotAdapter:
         try:
             platform = self.context.get_platform_inst(scope.platform_id)
             info = await platform.get_client().get_group_info(group_id=scope.group_id)
-            name = str(info.get("group_name") or "本群").strip() or "本群"
+            name = str(info.get("group_name") or "").strip() or DEFAULT_GROUP_NAME
         except Exception:  # noqa: BLE001 - OneBot 接口边界：降级为默认群名
             logger.warning(
                 "今日姻缘：读取群名失败，排行榜使用旧群名或“本群”。", exc_info=True
             )
-            return cached[1] if cached else "本群"
+            return cached[1] if cached else DEFAULT_GROUP_NAME
         self._group_names[key] = (time.monotonic() + GROUP_NAME_TTL_SECONDS, name)
         return name
 

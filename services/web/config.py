@@ -16,7 +16,7 @@ from ..message_templates import (
     render_message,
     set_message_values,
 )
-from ..settings import default_config, merge_sparse, validate_config
+from ..settings import validate_config
 from .base import ApiError, Resource, Route, endpoint
 
 # 试生成使用的示例人物，与回复预览一致；不读取真实群成员。
@@ -36,15 +36,25 @@ class ConfigRoutes(Resource):
     def routes(self) -> list[Route]:
         return [
             ("config", self.read, "GET", "Read global or group configuration"),
+            ("config/schema", self.schema, "GET", "Describe every setting"),
+            ("config/presets", self.presets, "GET", "List group presets"),
             ("config/llm-options", self.llm_options, "GET", "List models and personas"),
             ("config/llm-preview", self.llm_preview, "POST", "Try an AI reply"),
-            ("config/render-preview", self.render_preview, "GET", "Preview replies"),
+            ("config/render-preview", self.render_preview, "POST", "Preview replies"),
         ]
 
     @endpoint
     async def read(self):
         scope_id = await self.query_scope()
         return await asyncio.to_thread(self.app.config.view, scope_id, int(time.time()))
+
+    @endpoint
+    async def schema(self):
+        return self.app.config.schema()
+
+    @endpoint
+    async def presets(self):
+        return await asyncio.to_thread(self.app.config.presets)
 
     @endpoint
     async def llm_options(self):
@@ -64,12 +74,10 @@ class ConfigRoutes(Resource):
         if self.app.llm is None:
             raise ApiError("LLM_UNAVAILABLE", "插件尚未就绪，暂时无法试生成。", 503)
         payload = await self.body()
-        key, draft = payload.get("key"), payload.get("draft")
+        key = payload.get("key")
         if key not in LLM_REPLY_KEYS:
             raise ApiError("INVALID_KEY", "这条回复不支持 AI 生成。")
-        if not isinstance(draft, dict):
-            raise TypeError("draft 必须是完整配置对象。")
-        config = merge_sparse(default_config(), draft)
+        config, _ = await self._draft(payload)
         config["messages"]["results"][key]["llm"] = True
         config["messages"]["results"][key]["enabled"] = True
         validate_config(config)
@@ -97,6 +105,16 @@ class ConfigRoutes(Resource):
             )
         return {"text": str(result).replace(IMAGE_TOKEN, "").strip()}
 
+    async def _draft(self, payload: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+        scope_id = await asyncio.to_thread(self.resolve_scope, payload.get("scope_id"))
+        config = await asyncio.to_thread(
+            self.app.config.draft,
+            scope_id,
+            payload.get("changes") or {},
+            payload.get("resets") or [],
+        )
+        return config, scope_id
+
     def _preview_session(self, raw_scope: Any) -> tuple[int, str]:
         """试生成使用所选群的会话；全局配置下使用最近加入的群。"""
 
@@ -115,13 +133,12 @@ class ConfigRoutes(Resource):
 
     @endpoint
     async def render_preview(self):
-        """用所选范围的配置渲染“姻缘帮助”，同时返回卡片和纯文本两种形式。"""
+        """用草稿（没有改动时即已保存配置）渲染“姻缘帮助”，同时返回卡片和纯文本。"""
 
         runtime = self.app.runtime
         if runtime is None:
             raise ApiError("PREVIEW_UNAVAILABLE", "插件尚未完成初始化。", 503)
-        scope_id = await self.query_scope()
-        config, _revision = await asyncio.to_thread(self.storage.get_settings, scope_id)
+        config, _ = await self._draft(await self.body())
         result: dict[str, Any] = {}
         for mode in ("text", "card"):
             token = MESSAGE_CONTEXT.set({})

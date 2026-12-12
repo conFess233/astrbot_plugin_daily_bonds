@@ -427,7 +427,8 @@ def change(field_name: str, before: Any, after: Any) -> dict[str, Any]:
 
 def describe_scope(db: Connection, scope_id: int) -> dict[str, Any]:
     row = db.execute(
-        "SELECT id,platform_id,self_id,group_id FROM scopes WHERE id=?", (scope_id,)
+        "SELECT id,platform_id,self_id,group_id,group_name FROM scopes WHERE id=?",
+        (scope_id,),
     ).fetchone()
     if row is None:
         raise ValueError("scope_id 不属于当前插件实例。")
@@ -436,6 +437,7 @@ def describe_scope(db: Connection, scope_id: int) -> dict[str, Any]:
         "platform_id": row["platform_id"],
         "self_id": row["self_id"],
         "group_id": row["group_id"],
+        "group_name": row["group_name"],
     }
 
 

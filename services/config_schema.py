@@ -1,5 +1,7 @@
 """配置字段声明：默认值、类型、范围、可选值与群级覆盖范围的唯一来源。
 
+名称、说明与显示条件在 ``config_text`` 中按同一路径声明。
+
 默认配置、逐字段校验、群覆盖规则和管理页的表单描述都从 ``FIELDS`` 推导。
 跨字段的约束（例如 ``base <= maximum``）在 ``settings.validate_config`` 中检查。
 回复文案的默认值数量多、属于内容数据，放在 ``resources/defaults/messages.json``。
@@ -8,6 +10,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import math
 import re
@@ -18,10 +21,11 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..models.errors import ConfigurationError
+from .config_text import ACTION_LABELS, FIELD_TEXTS, MODE_LABELS, section_of
 
-MESSAGES_PATH = (
-    Path(__file__).resolve().parents[1] / "resources" / "defaults" / "messages.json"
-)
+_DEFAULTS_DIR = Path(__file__).resolve().parents[1] / "resources" / "defaults"
+MESSAGES_PATH = _DEFAULTS_DIR / "messages.json"
+MESSAGE_LABELS_PATH = _DEFAULTS_DIR / "message_labels.json"
 
 Kind = Literal[
     "bool",
@@ -56,8 +60,6 @@ class Field:
     scope: Literal["group", "global"] = "group"
     max_length: int | None = None
     error: str = ""
-    label: str = ""
-    hint: str = ""
 
     def to_json(self) -> dict[str, Any]:
         """管理页渲染表单用的描述（不含回复文案与指令别名的默认值）。"""
@@ -74,9 +76,19 @@ class Field:
                 data[key] = getattr(self, key)
         if self.choices:
             data["choices"] = list(self.choices)
-        for key in ("label", "hint"):
-            if getattr(self, key):
-                data[key] = getattr(self, key)
+        text = FIELD_TEXTS[self.path]
+        data["label"] = text.label
+        data["section"] = section_of(self.path)
+        if text.hint:
+            data["hint"] = text.hint
+        if text.unit:
+            data["unit"] = text.unit
+        if text.advanced:
+            data["advanced"] = True
+        if text.options:
+            data["options"] = [list(option) for option in text.options]
+        if text.when:
+            data["when"] = [condition.to_json() for condition in text.when]
         return data
 
 
@@ -406,6 +418,64 @@ def describe() -> list[dict[str, Any]]:
     """全部字段的描述，供管理页按声明渲染表单。"""
 
     return [field.to_json() for field in FIELDS]
+
+
+@functools.lru_cache(maxsize=1)
+def message_labels() -> dict[str, Any]:
+    """回复文案的名称、分类与发送时机；调用方不得修改。"""
+
+    return json.loads(MESSAGE_LABELS_PATH.read_text(encoding="utf-8"))
+
+
+_MESSAGE_PARTS = {
+    "text": "",
+    "alternatives": "其余文案",
+    "enabled": "是否发送",
+    "quote": "引用方式",
+    "llm": "AI 生成",
+    "llm_prompt": "AI 提示词",
+}
+
+
+def label_for(path: str) -> str:
+    """任意配置路径（含单条文案与指令别名）在页面和计划摘要里的名称。"""
+
+    parts = path.split(".")
+    if parts[0] == "messages" and len(parts) > 2:
+        entry = message_labels().get(parts[1], {}).get(parts[2])
+        name = entry["label"] if entry else parts[2]
+        part = _MESSAGE_PARTS.get(parts[3], parts[3]) if len(parts) > 3 else ""
+        return f"回复“{name}”{f' · {part}' if part else ''}"
+    if path.startswith("commands.keywords."):
+        return f"{ACTION_LABELS.get(parts[-1], parts[-1])} · 关键词"
+    text = FIELD_TEXTS.get(path)
+    if text is None:
+        return path
+    if parts[0] == "modes":
+        return f"{MODE_LABELS[parts[1]]} · {text.label}"
+    if path.startswith("render.types."):
+        return f"回复形式 · {text.label}"
+    return text.label
+
+
+def shown_value(path: str, value: Any) -> Any:
+    """计划摘要里显示的值：可选项换成名称，百分比与单位写全，名单写成文字。"""
+
+    text = FIELD_TEXTS.get(path)
+    if isinstance(value, bool):
+        return "开启" if value else "关闭"
+    if path.endswith(".quote"):
+        return {"default": "跟随默认", "on": "引用", "off": "不引用"}.get(value, value)
+    if text is not None:
+        if text.options:
+            return dict(text.options).get(value, value)
+        if text.unit == "%" and isinstance(value, float):
+            return f"{value * 100:g}%"
+        if text.unit and isinstance(value, (int, float)):
+            return f"{value:g}{'' if text.unit == '%' else ' '}{text.unit}"
+    if path == "access.groups.ids" and isinstance(value, list):
+        return [f"群 {item['group_id']}（机器人 {item['self_id']}）" for item in value]
+    return value
 
 
 def value_at(config: Mapping[str, Any], path: str) -> Any:
