@@ -16,6 +16,7 @@ from .config_admin import ConfigAdminService
 from .maintenance import MaintenanceService
 from .member_detail import MemberDetailService
 from .migration import MigrationService
+from .pause import ServicePause
 from .plans import PlanService
 from .storage import SQLiteStorage
 from .web.backups import BackupRoutes
@@ -63,6 +64,7 @@ class WebManager:
         self.maintenance = MaintenanceService(storage, data_root)
         self.migration = MigrationService(storage)
         self.plans = PlanService(storage)
+        self.pause = ServicePause()
         for kinds in (
             AdminCorrectionService(storage).plan_kinds(),
             self.catalog.plan_kinds(),
@@ -73,8 +75,16 @@ class WebManager:
             self.config.plan_kinds(
                 self.batch_images.validate_defaults, self._after_config
             ),
-            self.maintenance.plan_kinds(self._after_replace),
-            self.migration.plan_kinds(self._after_replace),
+            [
+                self.pause.wrap(kind, during_review=True)
+                if kind.name == "backup.restore"
+                else kind
+                for kind in self.maintenance.plan_kinds(self._after_replace)
+            ],
+            [
+                self.pause.wrap(kind, during_review=False)
+                for kind in self.migration.plan_kinds(self._after_replace)
+            ],
         ):
             self.plans.register(kinds)
 

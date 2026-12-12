@@ -34,8 +34,8 @@ export function planSummary({ summary, details }) {
   const rows = summary.changes.map((item) => h("li", {},
     h("span", { class: "name" }, item.field),
     h("span", { class: "values" },
-      item.before !== null && item.before !== undefined && h("del", {}, shown(item.before)),
-      h("ins", {}, shown(item.after)),
+      item.before !== null && item.before !== undefined && item.before !== item.after && h("del", {}, shown(item.before)),
+      h(item.before === item.after ? "span" : "ins", {}, shown(item.after)),
       (item.added || item.removed) && h("small", {}, `新增 ${item.added}，移除 ${item.removed}`))));
   return h("div", { class: "plan-summary" },
     facts.length > 0 && h("dl", { class: "kv" }, facts.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),

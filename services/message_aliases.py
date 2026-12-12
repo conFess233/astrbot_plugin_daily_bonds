@@ -95,6 +95,7 @@ SYSTEM_MESSAGES: dict[str, str] = {
     "results.unknown_result": "操作未完成：{code}",
     "errors.operation_error": "{detail}",
     "errors.syntax_error": "{detail}",
+    "errors.paused": "正在维护数据，请几分钟后再试。",
     "errors.members_unavailable": "暂时读取不到群成员列表，请稍后再试。",
 }
 

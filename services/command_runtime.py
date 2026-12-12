@@ -44,6 +44,7 @@ from .onebot import (
     mentioned_user_ids,
     replied_user_id,
 )
+from .pause import ServicePause
 from .preferences import DEFAULT as DEFAULT_PREFERENCE
 from .preferences import OPTIONS, Preference, PreferenceService
 from .sentiment import SentimentService
@@ -108,6 +109,9 @@ class _ActionContext:
 class CommandRuntime:
     """为每条群消息建立配置、成员、统计和玩法上下文。"""
 
+    # 由插件入口注入；恢复备份期间暂停处理。
+    pause: ServicePause | None = None
+
     def __init__(
         self,
         *,
@@ -166,6 +170,8 @@ class CommandRuntime:
     async def handle_group_message(self, event: Any) -> str | RuntimeReply | None:
         token = MESSAGE_CONTEXT.set({})
         try:
+            if self.pause is not None and self.pause.active:
+                return await self._paused_reply(event)
             return await self._handle_group_message(event)
         finally:
             MESSAGE_CONTEXT.reset(token)
@@ -685,6 +691,35 @@ class CommandRuntime:
         except CommandSyntaxError as exc:
             syntax_error = exc
         return command, syntax_error
+
+    async def _paused_reply(self, event: Any) -> str | None:
+        """维护期间不写入任何数据：普通消息忽略，指令得到一句说明。"""
+
+        if not str(getattr(event, "get_group_id", lambda: "")() or ""):
+            return None
+        scope = self.adapter.scope(event)
+        raw_event = self.adapter.raw_group_event(event, int(time.time()))
+        if raw_event.post_type != "message":
+            return None
+
+        def load() -> dict[str, Any] | None:
+            scope_id = self.storage.get_scope_id(scope)
+            if scope_id is None or not self.access.group_allowed(
+                self.storage.get_settings()[0], scope
+            ):
+                return None
+            config, _revision = self.storage.get_settings(scope_id)
+            return config if config["enabled"] else None
+
+        config = await asyncio.to_thread(load)
+        if config is None:
+            return None
+        bot_ids = self.access.bot_ids(config, scope.self_id)
+        command, _error = self._parse(raw_event.segments, config, bot_ids)
+        if command is None or raw_event.sender_id in bot_ids:
+            return None
+        event.should_call_llm(True)
+        return render_message(config, "errors", "paused")
 
     async def _members_unavailable(
         self,

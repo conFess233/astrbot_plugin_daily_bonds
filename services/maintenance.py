@@ -11,12 +11,15 @@ import tempfile
 import time
 import uuid
 import zipfile
+import zlib
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..models.errors import InvalidInputError, StorageError
 from . import backup_archive
+from .backup_store import BackupStore
+from .migration import check_database, open_copy
 from .plans import (
     After,
     AuditEntry,
@@ -39,6 +42,7 @@ class MaintenanceService:
         self.data_root = data_root
         self.jobs_root = data_root / "jobs"
         self.backups_root = data_root / "backups"
+        self.store = BackupStore(self.backups_root)
         self.media_root = data_root / "media"
 
     def plan_kinds(self, after_restore: After) -> list[PlanKind]:
@@ -115,15 +119,69 @@ class MaintenanceService:
     def create_backup(
         self, context: PlanContext, _data: dict[str, Any], _choices: Mapping[str, Any]
     ) -> PlanOutcome:
+        """生成后立即按恢复的全部步骤校验一遍，当场给出能否恢复的结论。"""
+
         artifact = self._build_backup(context.now)
-        result = self._create_job(
-            "backup", artifact, context.actor, context.now, {"complete": True}
-        )
         self.backups_root.mkdir(parents=True, exist_ok=True)
-        retained = self.backups_root / f"{context.now}-{result['job_id']}.zip"
-        shutil.copyfile(self.jobs_root / result["job_id"] / "artifact.zip", retained)
-        self._prune_backups(self._keep_count())
-        return PlanOutcome({**result, "retained_backup": retained.name})
+        target = self.backups_root / f"{context.now}-{context.plan_id}.zip"
+        artifact.replace(target)
+        self.store.prune(self._keep_count())
+        check = self.check_backup(target.name, context.now)
+        return PlanOutcome(
+            {"name": target.name, "bytes": target.stat().st_size, "check": check}
+        )
+
+    def check_backup(self, name: str, now: int) -> dict[str, Any]:
+        """把备份完整解包到临时目录并检查数据库与图片，不影响当前数据。"""
+
+        source = self.store.path(name)
+        if source is None:
+            raise ValueError("备份不存在或已被清理。")
+        staging = self.data_root / "staging" / "incoming"
+        staging.mkdir(parents=True, exist_ok=True)
+        problem = ""
+        with tempfile.TemporaryDirectory(prefix="check-", dir=staging) as temp:
+            try:
+                if source.suffix == ".zip":
+                    self._stage_restore(source, Path(temp) / "stage")
+                else:
+                    check_database(source)
+            except (ValueError, OSError) as exc:
+                problem = str(exc) or type(exc).__name__
+            except sqlite3.DatabaseError:
+                problem = "数据库文件已损坏。"
+        check = {"ok": not problem, "problem": problem, "checked_at": now}
+        self.store.record(name, check)
+        return check
+
+    def _stage_restore(
+        self, source: Path, stage: Path
+    ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+        """按恢复限额解包并检查备份；创建后的校验与真正恢复走同一段代码。"""
+
+        limits = self.storage.get_settings()[0]["resources"]
+        size = source.stat().st_size
+        if not size:
+            raise ValueError("备份文件为空。")
+        if size > int(limits["restore_max_bytes"]):
+            raise ValueError(
+                f"备份有 {size / 1048576:.0f} MB，超过“备份恢复大小上限”，请先在“玩法 → 运行与存储”中调高。"
+            )
+        stage.mkdir(parents=True, exist_ok=False)
+        try:
+            manifest, names = backup_archive.stage_backup(
+                source,
+                stage,
+                max_entries=int(limits["restore_max_entries"]),
+                max_expanded=int(limits["restore_max_expanded_bytes"]),
+            )
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            raise ValueError("备份压缩包已损坏。") from exc
+        return (
+            manifest,
+            names,
+            self._inspect_database(stage / "database.sqlite3", manifest),
+        )
 
     def _keep_count(self) -> int:
         config, _revision = self.storage.get_settings()
@@ -138,7 +196,7 @@ class MaintenanceService:
         if (
             row is None
             or row["actor"] != actor
-            or row["kind"] not in {"export", "backup"}
+            or row["kind"] != "export"
             or row["state"] != "completed"
             or int(row["expires_at"]) < int(time.time())
         ):
@@ -152,23 +210,13 @@ class MaintenanceService:
         return path, f"{row['kind']}-{job_id}.zip"
 
     def prepare_restore(
-        self, context: PlanContext, _params: Mapping[str, Any]
+        self, context: PlanContext, params: Mapping[str, Any]
     ) -> PlanDraft:
-        source = context.upload
+        source = context.upload or self.store.path(params.get("backup"))
         if source is None:
             raise ValueError("请选择完整备份 ZIP。")
-        config, revision = self.storage.get_settings()
-        limits = config["resources"]
-        if not 0 < source.stat().st_size <= int(limits["import_max_bytes"]):
-            raise ValueError("备份文件为空，或超过“导入包大小上限”。")
-        context.stage.mkdir(parents=True, exist_ok=False)
-        manifest, names = backup_archive.stage_backup(
-            source,
-            context.stage,
-            max_entries=int(limits["import_max_entries"]),
-            max_expanded=int(limits["import_max_expanded_bytes"]),
-        )
-        report = self._inspect_database(context.stage / "database.sqlite3", manifest)
+        revision = self.storage.get_settings()[1]
+        manifest, names, report = self._stage_restore(source, context.stage)
         with self.storage._lock:
             current_state_hash = self._current_state_hash_locked()
             current_scopes = [
@@ -259,7 +307,7 @@ class MaintenanceService:
                 self.backups_root / f"automatic-{now}-{context.plan_id}.zip"
             )
             backup_file.replace(automatic_backup)
-            self._prune_backups(self._keep_count())
+            self.store.prune(self._keep_count())
             result = {
                 "restored": True,
                 "automatic_backup": automatic_backup.name,
@@ -602,12 +650,7 @@ class MaintenanceService:
         return path
 
     def _inspect_database(self, path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-        # 备份由 WAL 库复制而来，文件头仍标记 WAL；静态副本没有 -shm，只读打开会失败。
-        # immutable 告诉 SQLite 文件不会被改动，跳过锁与共享内存。
-        connection = sqlite3.connect(
-            f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
-        )
-        connection.row_factory = sqlite3.Row
+        connection = open_copy(path)
         try:
             integrity = connection.execute("PRAGMA integrity_check").fetchall()
             foreign = connection.execute("PRAGMA foreign_key_check").fetchall()
@@ -646,7 +689,7 @@ class MaintenanceService:
                 applied
             ) or database_schema != manifest.get("database_schema"):
                 raise ValueError(
-                    "备份与当前插件的数据库版本不一致；旧版备份请用“版本迁移”导入其中的数据库。"
+                    "备份与当前插件的数据库版本不一致；请在较新的版本里恢复，或解压后用“导入旧数据库”导入其中的 database.sqlite3。"
                 )
             configuration_versions = [
                 {
@@ -766,9 +809,6 @@ class MaintenanceService:
         )
         os.close(descriptor)
         return Path(name)
-
-    def _prune_backups(self, keep_count: int) -> None:
-        backup_archive.prune_backups(self.backups_root, keep_count)
 
 
 def _scope_identity(scope: Mapping[str, Any]) -> tuple[str, ...]:

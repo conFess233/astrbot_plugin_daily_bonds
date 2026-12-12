@@ -611,6 +611,10 @@ fieldset.check-list legend { padding: 0 4px; color: var(--muted); font-size: 12.
 .danger-zone > summary { padding: 10px 12px; color: var(--danger); font-size: 13.5px; font-weight: 600; cursor: pointer; }
 .danger-zone[open] { padding-bottom: 12px; }
 .danger-zone > :not(summary) { margin-left: 12px; margin-right: 12px; }
+.query-table .chip { white-space: nowrap; }
+.row-actions { display: inline-flex; gap: 12px; white-space: nowrap; }
+.pause-notice { position: sticky; top: 12px; z-index: 5; align-items: center; justify-content: space-between; border-color: var(--warning); color: var(--text); }
+.pause-notice[hidden] { display: none; }
 .danger-card { border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
 .replace-review { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--line); }
 .replace-review .field { max-width: 420px; margin-top: 8px; }
@@ -676,6 +680,7 @@ fieldset.check-list legend { padding: 0 4px; color: var(--muted); font-size: 12.
   .titlebar { gap: 12px; margin-bottom: 14px; }
   .island { width: 100%; justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
   .island button { padding: 7px 12px; }
+  .pause-notice { flex-direction: column; align-items: flex-start; }
   .stat { padding: 12px; }
   .stat .value { font-size: 21px; }
   .card-pad, .side-card, .task { padding: 14px; }

@@ -489,6 +489,13 @@ def _system_texts() -> dict[str, FieldText]:
         "resources.import_max_expanded_bytes": advanced(
             "角色包解压上限", "不小于角色包大小上限。", "字节"
         ),
+        "resources.restore_max_bytes": advanced(
+            "备份恢复大小上限", "只限制恢复完整备份，与角色包导入无关。", "字节"
+        ),
+        "resources.restore_max_entries": advanced("备份恢复文件数上限", "", "项"),
+        "resources.restore_max_expanded_bytes": advanced(
+            "备份恢复解压上限", "不小于备份恢复大小上限。", "字节"
+        ),
         "resources.text_chunk_chars": advanced("长文本分片字符数", "", "字"),
         "resources.pending_invites_per_user": advanced("每人待处理赠送上限", "", "条"),
         "resources.avatar_cache_ttl_seconds": advanced("头像缓存时间", "", "秒"),

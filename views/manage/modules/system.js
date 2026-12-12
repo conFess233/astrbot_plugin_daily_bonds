@@ -1,15 +1,15 @@
-// 系统维护：备份与下载、恢复、导入旧数据库、导出角色包。
-import { createLatest, download, get, STALE } from "../core/api.js";
+// 系统维护：备份的校验与下载、恢复、导入旧数据库、导出角色包。
+import { createLatest, download, get, post, STALE } from "../core/api.js";
 import { guard } from "../core/context.js";
-import { button, bytes, card, field, groupName, h, loadFailed, loading, put, sectionHead, select, table, time, timeText } from "../core/dom.js";
+import { button, bytes, card, chip, field, groupName, h, loadFailed, loading, put, sectionHead, select, table, time, timeText } from "../core/dom.js";
 import { busyButton, toast } from "../core/motion.js";
 import { confirmPlan, planRejected, planSummary, preparePlan, prepareUpload, runPlan } from "../core/plans.js";
 import { POOL_MODES } from "./character-editor.js";
 
 let rebuild;
+let pauseHost;
 let backupHost;
 let exportHost;
-let importHost;
 let restorePanel;
 let importPanel;
 
@@ -17,51 +17,105 @@ async function saveFile(path, name) {
   try { await download(path, {}, name); } catch (error) { toast(error.message || "没有下载成功。", "bad"); }
 }
 
+// ── 维护模式 ──
+let pauseTimer;
+function showPause({ active, remaining_seconds: seconds }) {
+  clearInterval(pauseTimer);
+  pauseHost.hidden = !active;
+  if (!active) return;
+  const left = h("strong", {});
+  const until = Date.now() + seconds * 1000;
+  const tick = () => {
+    const rest = Math.max(0, Math.round((until - Date.now()) / 1000));
+    left.textContent = `${Math.floor(rest / 60)}:${String(rest % 60).padStart(2, "0")}`;
+    if (!rest) showPause({ active: false });
+  };
+  tick();
+  pauseTimer = setInterval(tick, 1000);
+  put(pauseHost, h("p", {}, "群内功能已暂停：不统计消息、不处理指令与到期事项、不做 AI 评估。", left, " 后自动恢复。"), button("立即恢复群内功能", resume));
+}
+
+async function resume() {
+  restorePanel?.reset();
+  try { showPause(await post("backups/resume")); } catch (error) { toast(error.message, "bad"); }
+}
+
 // ── 备份 ──
+const BACKUPS = { manual: "完整备份", before_restore: "恢复前自动备份", before_upgrade: "升级前自动备份", before_import: "导入前自动备份" };
+
 async function createBackup() {
   const control = backupHost.querySelector("[data-backup]");
   try {
-    const result = await busyButton(control, "正在备份…", () => runPlan("backup.create", {}, { submitNow: true }));
+    const result = await busyButton(control, "正在备份并校验…", () => runPlan("backup.create", {}, { submitNow: true }));
     if (!result) return;
-    toast(`备份已完成，${bytes(result.bytes)}。`, "ok", { action: "下载", onAction: () => saveFile(result.download, `daily-bonds-backup-${result.job_id}.zip`) });
-    await load();
+    if (result.check.ok) toast(`备份已完成并通过校验，${bytes(result.bytes)}。`, "ok", { action: "下载", onAction: () => saveBackup(result.name) });
+    else toast(`备份已生成，但不能恢复：${result.check.problem}`, "bad");
+    await loadBackups();
   } catch (error) { toast(`没有完成备份：${error.message}`, "bad"); }
+}
+const saveBackup = (name) => saveFile(`backups/files/${name}`, `daily-bonds-${name}`);
+
+async function checkBackup(control, name) {
+  try {
+    const check = await busyButton(control, "校验中…", () => post("backups/check", { name }));
+    toast(check.ok ? "校验通过，可以恢复。" : `不能恢复：${check.problem}`, check.ok ? "ok" : "bad");
+    await loadBackups();
+  } catch (error) { toast(error.message, "bad"); }
+}
+
+function checkState({ check }) {
+  if (!check) return chip("未校验");
+  return h("span", { title: check.problem }, chip(check.ok ? "可以恢复" : "不能恢复", check.ok ? "ok" : "bad"), h("small", { class: "muted block" }, check.ok ? timeText(check.checked_at) : check.problem));
+}
+
+function useBackup(item) {
+  const panel = item.complete ? restorePanel : importPanel;
+  panel.host.scrollIntoView({ behavior: "smooth", block: "center" });
+  panel.review(item);
 }
 
 function renderBackups(data) {
+  showPause(data.pause);
+  const list = data.backups.length ? h("div", { class: "query-table" }, table([
+    { label: "时间", cell: (item) => time(item.created_at) },
+    { label: "来源", cell: (item) => h("span", {}, BACKUPS[item.kind], !item.complete && h("small", { class: "muted block" }, "只有数据库，不含图片")) },
+    { label: "大小", cell: (item) => bytes(item.bytes) },
+    { label: "校验", cell: checkState },
+    { label: "操作", cell: (item) => h("span", { class: "row-actions" }, button("下载", () => saveBackup(item.name), { class: "link-btn" }),
+      button("校验", (event) => checkBackup(event.currentTarget, item.name), { class: "link-btn" }), button(item.complete ? "恢复" : "导入", () => useBackup(item), { class: "link-btn" })) },
+  ], data.backups)) : h("p", { class: "muted" }, "还没有备份。");
   const reports = data.reports.length > 0 && h("details", { class: "config-sub" }, h("summary", {}, `升级记录（${data.reports.length}）`),
     table([{ label: "时间", cell: (item) => time(item.created_at) }, { label: "版本", cell: (item) => `${item.from_version} → ${item.to_version}` }, { label: "方式", cell: (item) => ({ manual_import: "手动导入" }[item.source] || "自动升级") }], data.reports));
-  put(backupHost, card("完整备份", "数据库、配置与全部角色图片，可在“恢复”中使用", [h("p", { class: "muted" }, "建议在升级、批量修改或恢复之前先备份一次，并下载到别处保存。"), reports],
+  put(backupHost, card("备份", "完整备份包含数据库、配置与全部角色图片", [list, h("p", { class: "hint" }, "备份存放在插件数据目录里，超出保留份数时删除最旧的。重要的请下载到别处保存。"), reports],
     button("立即备份", createBackup, { class: "btn btn-primary btn-sm", data: { backup: "" } })));
-  const source = select([["", "选择文件上传"], ...data.backups.map((item) => [item.name, `升级前自动备份 · ${timeText(item.created_at)} · ${bytes(item.bytes)}`])], data.backups[0]?.name || "", () => importPanel.reset());
-  importPanel = replacePanel({
-    kind: "backup.import_database", title: "导入旧数据库", note: "用于把升级前的 state.sqlite3 导回来；图片不包含在数据库里",
-    accept: ".sqlite3,.db,application/vnd.sqlite3,application/octet-stream", source, danger: "导入并替换当前数据", next: "导入数据库",
-  });
-  put(importHost, importPanel.host);
 }
 
 /**
  * 会整体替换数据的两种操作共用：选文件 → 核对 → 确认。文件或来源一变，
  * 已有的核对结果、群对应关系与迟到的响应全部作废。
  */
-function replacePanel({ kind, title, note, accept, source, danger, next }) {
+function replacePanel({ kind, title, note, accept, danger, next, pauses }) {
   const latest = createLatest();
   const report = h("div", { "aria-live": "polite" });
   const file = h("input", { type: "file", accept, "aria-label": "备份文件" });
-  const reset = () => { latest.cancel(); report.textContent = ""; file.hidden = Boolean(source?.value); };
+  const reset = () => { latest.cancel(); report.textContent = ""; };
   file.addEventListener("change", reset);
 
-  const check = button("核对内容", async () => {
-    if (!source?.value && !file.files[0]) { toast("请先选择文件。", "bad"); return; }
+  const check = button("核对内容", () => {
+    if (!file.files[0]) { toast("请先选择文件。", "bad"); return undefined; }
+    return inspect(file.files[0].name, () => prepareUpload(kind, file.files[0]));
+  }, { class: "btn btn-tonal btn-sm" });
+
+  async function inspect(name, prepare) {
     if (!await guard(["config", "character"], next)) return;
     reset();
-    const name = source?.value || file.files[0].name;
     try {
-      const plan = await busyButton(check, "核对中…", () => latest(source?.value ? preparePlan(kind, { backup: source.value }) : prepareUpload(kind, file.files[0])));
-      if (plan !== STALE) review(plan, name);
+      const plan = await busyButton(check, "核对中…", () => latest(prepare()));
+      if (plan === STALE) return;
+      review(plan, name);
+      if (pauses) showPause(await get("backups/pause"));
     } catch (error) { put(report, h("p", { class: "notice", role: "alert" }, `不能使用这个文件：${error.message}`)); }
-  }, { class: "btn btn-tonal btn-sm" });
+  }
 
   function review(plan, name) {
     const { backup_created_at: created, scope_mappings: mappings = [], current_scopes: current = [] } = plan.details;
@@ -76,7 +130,7 @@ function replacePanel({ kind, title, note, accept, source, danger, next }) {
     }));
     put(report, h("div", { class: "replace-review" }, h("dl", { class: "kv" }, h("dt", {}, "来源"), h("dd", {}, name), created && [h("dt", {}, "备份时间"), h("dd", {}, timeText(created))], mappings.length > 0 && [h("dt", {}, "群"), h("dd", {}, `${mappings.length} 个，其中 ${mappings.length - unmatched.length} 个自动对应`)]),
       planSummary(plan), unmatched.length > 0 && h("div", {}, h("h4", {}, "指定对应的群"), h("p", { class: "hint" }, "这些群在当前数据里找不到，多半是换了机器人或平台实例。"), unmatched.map(choose)),
-      h("div", { class: "actions end" }, button("取消", () => { reset(); file.value = ""; }), commit)));
+      h("div", { class: "actions end" }, button("取消", () => { file.value = ""; if (pauses) resume(); else reset(); }), commit)));
   }
 
   async function submit(plan, mapping, name) {
@@ -87,11 +141,14 @@ function replacePanel({ kind, title, note, accept, source, danger, next }) {
       file.value = "";
       toast("已完成，页面正在读取新数据。");
       await rebuild();
-    } catch (error) { if (planRejected(error)) reset(); toast(error.message, "bad"); }
+    } catch (error) {
+      if (planRejected(error)) reset();
+      toast(error.message, "bad");
+      if (pauses) showPause(await get("backups/pause"));
+    }
   }
 
-  if (source) file.hidden = Boolean(source.value);
-  return { reset, host: h("section", { class: "card card-pad danger-card" }, h("div", { class: "card-title" }, h("div", {}, h("h3", {}, title), h("p", {}, note))), h("div", { class: "inline-form" }, source, file, check), report) };
+  return { reset, review: (item) => inspect(`${BACKUPS[item.kind]} · ${timeText(item.created_at)}`, () => preparePlan(kind, { backup: item.name })), host: h("section", { class: "card card-pad danger-card" }, h("div", { class: "card-title" }, h("div", {}, h("h3", {}, title), h("p", {}, note))), h("div", { class: "inline-form" }, file, check), report) };
 }
 
 // ── 导出角色包 ──
@@ -109,11 +166,12 @@ function renderExport(pools) {
     pools.length ? h("div", { class: "check-list" }, boxes.map(([pool, input]) => h("label", { class: "check-field" }, input, `${pool.name}（${POOL_MODES[pool.mode]}，${pool.character_count} 个角色）`))) : h("p", { class: "muted" }, "还没有角色池。"), run));
 }
 
+async function loadBackups() { renderBackups(await get("backups")); }
+
 async function load() {
   if (!backupHost.childElementCount) put(backupHost, loading());
   try {
-    const [backups, pools] = await Promise.all([get("backups"), get("catalog/pools")]);
-    renderBackups(backups);
+    const [, pools] = await Promise.all([loadBackups(), get("catalog/pools")]);
     renderExport(pools);
   } catch (error) { put(backupHost, loadFailed(error, load)); }
 }
@@ -121,11 +179,12 @@ async function load() {
 export default {
   async mount(host, context) {
     ({ rebuild } = context);
+    pauseHost = h("div", { class: "notice pause-notice", role: "status", hidden: true });
     backupHost = h("div");
     exportHost = h("div");
-    importHost = h("div");
-    restorePanel = replacePanel({ kind: "backup.restore", title: "从备份恢复", note: "替换当前全部数据与图片；恢复前会自动备份一次", accept: ".zip,application/zip", danger: "恢复并替换当前数据", next: "恢复备份" });
-    host.append(...sectionHead("系统维护"), h("div", { class: "stack" }, backupHost, exportHost, restorePanel.host, importHost));
+    restorePanel = replacePanel({ kind: "backup.restore", title: "从备份恢复", note: "上传下载到别处的备份；核对期间会暂停群内功能，替换前自动备份一次", accept: ".zip,application/zip", danger: "恢复并替换当前数据", next: "恢复备份", pauses: true });
+    importPanel = replacePanel({ kind: "backup.import_database", title: "导入旧数据库", note: "导入升级前的 state.sqlite3；数据库里没有图片", accept: ".sqlite3,.db,application/vnd.sqlite3,application/octet-stream", danger: "导入并替换当前数据", next: "导入数据库" });
+    host.append(...sectionHead("系统维护"), h("div", { class: "stack" }, pauseHost, backupHost, restorePanel.host, importPanel.host, exportHost));
     await load();
   },
   async show(params) { if (params?.backup) await createBackup(); },

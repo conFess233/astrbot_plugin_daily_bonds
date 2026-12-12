@@ -115,6 +115,11 @@ def validate_config(config: Mapping[str, Any]) -> None:
         < config["resources"]["import_max_bytes"]
     ):
         raise ConfigurationError("导入展开上限不能小于上传上限")
+    if (
+        config["resources"]["restore_max_expanded_bytes"]
+        < config["resources"]["restore_max_bytes"]
+    ):
+        raise ConfigurationError("备份恢复解压上限不能小于大小上限")
     _validate_llm(config)
     _validate_sentiment(config)
     validate_keywords(config["commands"]["keywords"])

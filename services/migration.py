@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import sqlite3
 import uuid
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models.errors import InvalidInputError, StorageError
+from .backup_store import BackupStore
 from .plans import (
     After,
     AuditEntry,
@@ -31,13 +31,46 @@ from .schema import BASELINE_VERSION
 from .storage import SQLiteStorage
 
 _PLAN_TTL_SECONDS = 1800
-_BACKUP_NAME = re.compile(r"pre-(?:migration|import)-[\w.-]+\.sqlite3")
 
 _COUNT_QUERIES = {
     "scopes": "SELECT COUNT(*) FROM scopes",
     "active_relationships": "SELECT COUNT(*) FROM relationships WHERE state='active'",
     "characters": "SELECT COUNT(*) FROM characters WHERE deleted_at IS NULL",
 }
+
+
+def open_copy(path: Path) -> sqlite3.Connection:
+    """只读打开静态的数据库副本。
+
+    备份由 WAL 库复制而来，文件头仍标记 WAL；静态副本没有 -shm，普通只读打开会失败。
+    immutable 告诉 SQLite 文件不会被改动，跳过锁与共享内存。
+    """
+
+    connection = sqlite3.connect(
+        f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
+    )
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _require_plugin_database(connection: sqlite3.Connection) -> None:
+    check = connection.execute("PRAGMA integrity_check").fetchall()
+    if len(check) != 1 or check[0][0] != "ok":
+        raise InvalidInputError("数据库完整性检查未通过。")
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone():
+        raise InvalidInputError("这不是今日姻缘的数据库文件。")
+
+
+def check_database(path: Path) -> None:
+    """单独的数据库备份是否完整可读；不合格时抛出原因。"""
+
+    connection = open_copy(path)
+    try:
+        _require_plugin_database(connection)
+    finally:
+        connection.close()
 
 
 class MigrationService:
@@ -55,37 +88,22 @@ class MigrationService:
             )
         ]
 
-    def overview(self) -> dict[str, Any]:
+    def reports(self) -> list[dict[str, Any]]:
         with self.storage.read() as db:
             rows = db.execute(
                 "SELECT id,source,from_version,to_version,report_json,created_at FROM migration_reports ORDER BY created_at DESC LIMIT 20"
             ).fetchall()
-        backups = []
-        if self.backup_dir.is_dir():
-            for path in sorted(self.backup_dir.glob("pre-*.sqlite3"), reverse=True):
-                if _BACKUP_NAME.fullmatch(path.name):
-                    stat = path.stat()
-                    backups.append(
-                        {
-                            "name": path.name,
-                            "bytes": stat.st_size,
-                            "created_at": int(stat.st_mtime),
-                        }
-                    )
-        return {
-            "reports": [
-                {
-                    "id": row["id"],
-                    "source": row["source"],
-                    "from_version": row["from_version"],
-                    "to_version": row["to_version"],
-                    "report": json.loads(row["report_json"]),
-                    "created_at": row["created_at"],
-                }
-                for row in rows
-            ],
-            "backups": backups,
-        }
+        return [
+            {
+                "id": row["id"],
+                "source": row["source"],
+                "from_version": row["from_version"],
+                "to_version": row["to_version"],
+                "report": json.loads(row["report_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
 
     def prepare(self, context: PlanContext, params: Mapping[str, Any]) -> PlanDraft:
         """复制来源到暂存区并检查；不修改当前数据。"""
@@ -96,13 +114,10 @@ class MigrationService:
         if context.upload is not None:
             source = context.upload
         else:
-            if not isinstance(backup_name, str) or not _BACKUP_NAME.fullmatch(
-                backup_name
-            ):
-                raise InvalidInputError("备份文件名无效。")
-            source = self.backup_dir / backup_name
-            if not source.is_file():
+            found = BackupStore(self.backup_dir).path(backup_name)
+            if found is None or found.suffix != ".sqlite3":
                 raise InvalidInputError("所选备份不存在。")
+            source = found
         context.stage.mkdir(parents=True, exist_ok=False)
         staged = context.stage / "state.sqlite3"
         shutil.copyfile(source, staged)
@@ -215,21 +230,9 @@ class MigrationService:
         return outcome
 
     def _inspect(self, path: Path) -> dict[str, Any]:
-        # 备份由 WAL 库复制而来，文件头仍标记 WAL；静态副本没有 -shm，只读打开会失败。
-        # immutable 告诉 SQLite 文件不会被改动，跳过锁与共享内存。
-        connection = sqlite3.connect(
-            f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True
-        )
-        connection.row_factory = sqlite3.Row
+        connection = open_copy(path)
         try:
-            check = connection.execute("PRAGMA integrity_check").fetchall()
-            if len(check) != 1 or check[0][0] != "ok":
-                raise InvalidInputError("数据库完整性检查未通过。")
-            has_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-            ).fetchone()
-            if not has_table:
-                raise InvalidInputError("这不是今日姻缘的数据库文件。")
+            _require_plugin_database(connection)
             applied = [
                 {"version": int(row["version"]), "sha256": row["checksum"]}
                 for row in connection.execute(

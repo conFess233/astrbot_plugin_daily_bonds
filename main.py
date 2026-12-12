@@ -110,6 +110,7 @@ class DailyBondsPlugin(Star):
             )
             web_manager.runtime_reset = self._after_restore
             web_manager.runtime = self._runtime
+            self._runtime.pause = web_manager.pause
             web_manager.llm = llm
             web_manager.config_saved = self._after_config_saved
             self._sentiment_task = asyncio.create_task(
@@ -287,6 +288,11 @@ class DailyBondsPlugin(Star):
         except Exception:  # noqa: BLE001 - 后台任务边界：记录后继续运行
             logger.exception("今日姻缘：内置素材下载任务失败，可在后续启动时重试。")
 
+    def _paused(self) -> bool:
+        """恢复备份期间后台任务不写入数据。"""
+
+        return self._web_manager is not None and self._web_manager.pause.active
+
     async def _sentiment_loop(
         self, sentiment: SentimentService, llm: LLMService
     ) -> None:
@@ -294,6 +300,8 @@ class DailyBondsPlugin(Star):
 
         while True:
             await asyncio.sleep(60)
+            if self._paused():
+                continue
             try:
                 llm.prune()
                 await sentiment.tick()
@@ -309,6 +317,9 @@ class DailyBondsPlugin(Star):
         cleanup_retry_at = 0
         while True:
             try:
+                if self._paused():
+                    await asyncio.sleep(5)
+                    continue
                 now = int(time.time())
                 expired = await notifications.expire_due(now)
                 if expired:
