@@ -240,113 +240,70 @@ class SQLiteStorage:
         expected_revision: int,
         now: int,
         updated_by: str,
-        request_id: str | None = None,
-        request_hash: str | None = None,
     ) -> int:
         """按 revision 乐观锁保存配置；群值必须是稀疏覆盖。"""
 
-        key = "global" if scope_id is None else f"scope:{scope_id}"
-        if (request_id is None) != (request_hash is None):
-            raise StorageError("幂等请求编号和摘要必须同时提供。")
-        endpoint = f"settings:{key}"
         with self.transaction() as db:
-            if request_id is not None and request_hash is not None:
-                previous = db.execute(
-                    "SELECT request_hash,response_json FROM web_request_dedup WHERE actor_username=? AND endpoint=? AND request_id=?",
-                    (updated_by, endpoint, request_id),
-                ).fetchone()
-                if previous is not None:
-                    if previous["request_hash"] != request_hash:
-                        raise StorageError("request_id 已被用于不同的请求内容。")
-                    return int(json.loads(previous["response_json"])["revision"])
-            row = db.execute(
-                "SELECT revision FROM settings WHERE scope_key=?", (key,)
-            ).fetchone()
-            current_revision = int(row["revision"]) if row else 0
-            if current_revision != expected_revision:
-                raise StorageError(
-                    f"配置版本冲突：期望 {expected_revision}，当前 {current_revision}。"
-                )
-            if scope_id is None:
-                # 全局配置只存与默认不同的部分：没改过的项随新版本默认值更新。
-                full = merge_sparse(shared_defaults(), value)
-                validate_config(full)
-                saved = sparse_diff(shared_defaults(), full)
-            else:
-                try:
-                    check_scope_override(value)
-                except ConfigurationError as exc:
-                    raise StorageError(str(exc)) from exc
-                defaults = default_config()
-                merged = merge_sparse(defaults, value)
-                validate_config(merged)
-                saved = dict(value)
-            revision = current_revision + 1
-            db.execute(
-                """INSERT INTO settings(scope_key,revision,schema_version,value_json,updated_at,updated_by)
-                   VALUES(?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET
-                   revision=excluded.revision,schema_version=excluded.schema_version,
-                   value_json=excluded.value_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by""",
-                (
-                    key,
-                    revision,
-                    self.schema_version,
-                    json.dumps(saved, ensure_ascii=False, allow_nan=False),
-                    now,
-                    updated_by,
-                ),
+            return self.write_settings(
+                db,
+                scope_id,
+                value,
+                expected_revision=expected_revision,
+                now=now,
+                updated_by=updated_by,
             )
-            if request_id is not None and request_hash is not None:
-                global_revision = revision
-                if scope_id is not None:
-                    global_row = db.execute(
-                        "SELECT revision FROM settings WHERE scope_key='global'"
-                    ).fetchone()
-                    global_revision = int(global_row["revision"]) if global_row else 0
-                db.execute(
-                    """INSERT INTO web_request_dedup(actor_username,endpoint,request_id,request_hash,response_json,created_at)
-                       VALUES(?,?,?,?,?,?)""",
-                    (
-                        updated_by,
-                        endpoint,
-                        request_id,
-                        request_hash,
-                        json.dumps(
-                            {
-                                "revision": revision,
-                                "global_revision": global_revision,
-                            }
-                        ),
-                        now,
-                    ),
-                )
-            return revision
 
-    def get_settings_request_replay(
-        self, scope_id: int | None, actor: str, request_id: str, request_hash: str
-    ) -> dict[str, int] | None:
-        """Return the original saved revisions, or reject a reused key with other content."""
+    def write_settings(
+        self,
+        db: sqlite3.Connection,
+        scope_id: int | None,
+        value: Mapping[str, Any],
+        *,
+        expected_revision: int,
+        now: int,
+        updated_by: str,
+    ) -> int:
+        """在调用方的事务里保存配置，规则同 ``save_settings``。"""
 
         key = "global" if scope_id is None else f"scope:{scope_id}"
-        endpoint = f"settings:{key}"
-        with self._lock:
-            row = (
-                self._connection()
-                .execute(
-                    "SELECT request_hash,response_json FROM web_request_dedup WHERE actor_username=? AND endpoint=? AND request_id=?",
-                    (actor, endpoint, request_id),
-                )
-                .fetchone()
+        row = db.execute(
+            "SELECT revision FROM settings WHERE scope_key=?", (key,)
+        ).fetchone()
+        current_revision = int(row["revision"]) if row else 0
+        if current_revision != expected_revision:
+            raise StorageError(
+                f"配置版本冲突：期望 {expected_revision}，当前 {current_revision}。"
             )
-        if row is None:
-            return None
-        if row["request_hash"] != request_hash:
-            raise StorageError("request_id 已被用于不同的请求内容。")
-        result = json.loads(row["response_json"])
-        return {
-            "revision": int(result["revision"]),
-            "global_revision": int(result["global_revision"]),
-        }
+        if scope_id is None:
+            # 全局配置只存与默认不同的部分：没改过的项随新版本默认值更新。
+            full = merge_sparse(shared_defaults(), value)
+            validate_config(full)
+            saved = sparse_diff(shared_defaults(), full)
+        else:
+            try:
+                check_scope_override(value)
+            except ConfigurationError as exc:
+                raise StorageError(str(exc)) from exc
+            defaults = default_config()
+            merged = merge_sparse(defaults, value)
+            validate_config(merged)
+            saved = dict(value)
+        revision = current_revision + 1
+        db.execute(
+            """INSERT INTO settings(scope_key,revision,schema_version,value_json,updated_at,updated_by)
+               VALUES(?,?,?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET
+               revision=excluded.revision,schema_version=excluded.schema_version,
+               value_json=excluded.value_json,updated_at=excluded.updated_at,updated_by=excluded.updated_by""",
+            (
+                key,
+                revision,
+                self.schema_version,
+                json.dumps(saved, ensure_ascii=False, allow_nan=False),
+                now,
+                updated_by,
+            ),
+        )
+        return revision
 
     def ensure_current_period(
         self,

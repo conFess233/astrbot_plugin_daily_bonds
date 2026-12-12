@@ -1,5 +1,5 @@
 // 配置模块：草稿、条件显示、玩法/消息/高级三类编辑区、改动列表与保存胶囊。
-import { $, CONFIG_HINTS, CONFIG_OPTIONS, FLOAT_CONFIG_PATHS, apiGet, apiPost, configFields, configTabs, fieldCards, finishSave, loadConfig, placeIslandPill, renderFormField, renderFormSync, scopeSelect, setBusy, showNotice, state, submitDraft, updateDirtyState } from "./app.js";
+import { $, CONFIG_HINTS, CONFIG_OPTIONS, FLOAT_CONFIG_PATHS, apiGet, apiPost, configFields, preparePlan, configTabs, fieldCards, finishSave, loadConfig, placeIslandPill, renderFormField, renderFormSync, scopeSelect, setBusy, showNotice, state, submitDraft, updateDirtyState } from "./app.js";
 import { REPLY_PATH, changedPaths, configAt, configLeaves, displayValue, fromUiConfig, isPercentPath, isVariantPath, serializeDraft, templateParts, toUiConfig, variantPathOf } from "./config-model.js";
 import { confirmAction } from "./confirm-dialog.js";
 import { dataTable } from "./data-workspace.js";
@@ -1351,7 +1351,7 @@ function llmPreviewBox(path) {
     catch (error) { result.textContent = error.message || "草稿有误，请先修正。"; return; }
     button.disabled = true; button.textContent = "生成中…";
     try {
-      const response = await apiPost("llm/preview", { key: path.split(".").at(-1), scope_id: state.scopeId, draft: fromUiConfig(draft) });
+      const response = await apiPost("config/llm-preview", { key: path.split(".").at(-1), scope_id: state.scopeId, draft: fromUiConfig(draft) });
       result.textContent = `生成结果：${response.data.text}`;
     } catch (error) { result.textContent = error.message || "生成失败，群里会改发预设文案。"; }
     finally { button.disabled = false; button.textContent = "试生成一条"; }
@@ -1587,8 +1587,9 @@ export async function previewDraft() {
   setBusy(true);
   try {
     const { draft, override } = validateDraft();
-    const result = await apiPost("config/preview", apiConfigPayload({ scope_id: state.scopeId, draft, ...(state.scopeId === "global" ? {} : { override }) }));
-    configFeedback(state.scopeId === "global" ? `校验通过，影响 ${result.data.affected_scopes.length} 个已记录群。草稿尚未保存。` : "校验通过，仅作用于所选群；草稿尚未保存。", "success");
+    const payload = apiConfigPayload({ scope_id: state.scopeId, draft, ...(state.scopeId === "global" ? {} : { override }) });
+    const { details } = await preparePlan("config.save", { ...payload, expected_revision: state.revision });
+    configFeedback(state.scopeId === "global" ? `校验通过，影响 ${details.affected_scopes.length} 个已记录群。草稿尚未保存。` : "校验通过，仅作用于所选群；草稿尚未保存。", "success");
   } catch (error) { configFeedback(error.message || "配置校验失败。"); showConfigError(error.message || ""); }
   finally { setBusy(false); updateDirtyState(); }
 }

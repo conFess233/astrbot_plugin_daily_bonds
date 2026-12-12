@@ -1,5 +1,5 @@
 // 角色模块：仓库同步、角色与角色池列表、角色编辑卡片、图片网格与灯箱。
-import { $, apiGet, apiPost, catalogLayout, imagePreviewCache, loadCatalog, loadCharacter, newCharacter, persistCharacterImages, setCharacterFilter, showNotice, state } from "./app.js";
+import { $, apiGet, catalogLayout, commitPlan, describePlan, imagePreviewCache, loadCatalog, loadCharacter, newCharacter, persistCharacterImages, preparePlan, runPlan, setCharacterFilter, showNotice, state } from "./app.js";
 import { confirmAction } from "./confirm-dialog.js";
 import { applyIcons, icon } from "./icons.js";
 import { openSheet } from "./motion.js";
@@ -59,11 +59,12 @@ export async function checkCatalogSync(force) {
   $("#catalog-sync-check").disabled = true;
   $("#catalog-sync-banner").textContent = "正在检查仓库更新…";
   try {
-    const result = await apiPost("catalog-sync/check", { force });
-    state.catalogSyncPlan = result.data;
-    renderCatalogSync(result.data);
-    if (result.data.updates) showNotice(`发现 ${result.data.updates} 项仓库角色配置更新。`, "success");
-    else if (force && !result.data.unavailable) showNotice("仓库角色配置已是最新。", "success");
+    const plan = await preparePlan("catalog.sync", { force });
+    const { details } = plan;
+    state.catalogSyncPlan = plan;
+    renderCatalogSync(details);
+    if (details.updates) showNotice(`发现 ${details.updates} 项仓库角色配置更新。`, "success");
+    else if (force && !details.unavailable) showNotice("仓库角色配置已是最新。", "success");
   } catch (error) {
     state.catalogSyncPlan = null;
     $("#catalog-sync-items").replaceChildren();
@@ -90,7 +91,7 @@ function pumpCovers() {
     coversLoading += 1;
     const key = `${hash}@${COVER_SIZE}`;
     if (!imagePreviewCache.has(key)) {
-      imagePreviewCache.set(key, apiGet(`media/preview/${encodeURIComponent(hash)}`, { size: COVER_SIZE }).then((response) => response.data.src));
+      imagePreviewCache.set(key, apiGet(`catalog/media/${encodeURIComponent(hash)}`, { size: COVER_SIZE }).then((response) => response.data.src));
     }
     imagePreviewCache.get(key)
       .then((src) => { image.src = src; frame.classList.remove("loading"); })
@@ -204,8 +205,7 @@ async function runBatch(action) {
   const poolAction = action === "add_pool" || action === "remove_pool";
   const pool = state.pools.find((item) => item.id === $("#batch-pool").value);
   if (poolAction && !pool) { showNotice("请先新建角色池。", "error"); return; }
-  const result = await apiPost("characters/batch", { ids, action, ...(poolAction ? { pool_id: pool.id } : {}), request_id: crypto.randomUUID() });
-  const { updated, unchanged, mismatched } = result.data;
+  const { updated, unchanged, mismatched } = await runPlan("character.batch", { ids, action, ...(poolAction ? { pool_id: pool.id } : {}) });
   const parts = [`已更新 ${updated} 个`];
   if (unchanged) parts.push(`${unchanged} 个无需改动`);
   if (mismatched.length) parts.push(`${mismatched.length} 个性别与角色池不符，未加入`);
@@ -410,7 +410,7 @@ function thumbButton(hash, removable) {
     wrap.append(remove);
   }
   if (!imagePreviewCache.has(hash)) {
-    imagePreviewCache.set(hash, apiGet(`media/preview/${encodeURIComponent(hash)}`).then((response) => response.data.src));
+    imagePreviewCache.set(hash, apiGet(`catalog/media/${encodeURIComponent(hash)}`).then((response) => response.data.src));
   }
   imagePreviewCache.get(hash).then((src) => {
     if (!wrap.isConnected) return;
@@ -479,15 +479,11 @@ export function openCharacterSheet() {
   });
 }
 
-export async function removeCatalogItem(kind, id, endpoint) {
-  const preview = await apiPost(`${endpoint}/delete-preview`, { id });
-  const impact = preview.data.impact;
-  if (!await confirmAction(`将软删除 ${id}。\n影响：${JSON.stringify(impact)}\n继续吗？`)) return;
-  const result = await apiPost(`${endpoint}/delete`, {
-    entity_kind: kind, entity_id: id, preflight_id: preview.data.preflight_id,
-    reason: "AstrBot 管理页面删除", request_id: crypto.randomUUID(),
-  });
-  showNotice(`已软删除 ${id}`, "success");
+export async function removeCatalogItem(kind, id) {
+  const plan = await preparePlan(`${kind}.delete`, { id });
+  if (!await confirmAction(`${describePlan(plan)}\n继续吗？`)) return;
+  await commitPlan(plan);
+  showNotice(`已删除 ${id}`, "success");
   // 被删除的选中项清空详情并退回普通档。
   if (kind === "character") { setCatalogWide(false); newCharacter(); } else newPool();
   await loadCatalog();

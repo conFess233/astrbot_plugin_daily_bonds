@@ -15,7 +15,7 @@ function formatTime(seconds) {
   return new Date(seconds * 1000).toLocaleString();
 }
 
-export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmAction, showNotice }) {
+export function initStatusAndMigration({ apiGet, preparePlan, prepareUploadPlan, commitPlan, describePlan, confirmAction, showNotice }) {
   const $ = (selector) => document.querySelector(selector);
   const scopeId = () => $("#data-scope")?.value || "";
 
@@ -34,7 +34,7 @@ export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmActi
     if (!scopeId()) { output.textContent = "请先在上方选择群。"; return; }
     if (!/^\d+$/.test(userId)) { output.textContent = "请填写数字 QQ 号。"; $("#data-user").focus(); return; }
     output.textContent = "正在查询…";
-    const { data } = await apiGet("status/user", { scope_id: scopeId(), user_id: userId });
+    const { data } = await apiGet("members/status", { scope_id: scopeId(), user_id: userId });
     const heading = element("p", `${data.name}（${userId}）· ${data.reset_at} 重置`);
     const blocks = data.modes.map((item) => {
       const block = element("section", undefined, "status-mode");
@@ -67,7 +67,7 @@ export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmActi
     const card = $("#render-preview-card-output");
     const text = $("#render-preview-text");
     card.textContent = "正在渲染…";
-    const { data } = await apiGet("render/preview", scopeId() ? { scope_id: scopeId() } : {});
+    const { data } = await apiGet("config/render-preview", scopeId() ? { scope_id: scopeId() } : {});
     text.textContent = data.text || "（空）";
     if (data.image) {
       const image = element("img");
@@ -85,7 +85,7 @@ export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmActi
     const host = $("#migration-reports");
     if (!host) return;
     try {
-      const { data } = await apiGet("migration");
+      const { data } = await apiGet("backups");
       const select = $("#migration-backup");
       select.replaceChildren(new Option(data.backups.length ? "（不使用备份）" : "（无可用备份）", ""));
       for (const backup of data.backups) {
@@ -113,18 +113,6 @@ export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmActi
     } catch (error) { host.textContent = error.message || "迁移记录读取失败。"; }
   }
 
-  function showPlan(data) {
-    const host = $("#migration-plan");
-    const lines = [
-      `数据库版本 v${data.version}，迁移后为 v${data.target_version}。`,
-      `包含 ${data.scopes} 个群、${data.active_relationships} 段当前关系、${data.characters} 个角色。`,
-    ];
-    const notes = Object.entries(data.settings_notes || {}).flatMap(([scope, items]) => items.map((item) => `${scope}：${item}`));
-    const list = element("ul");
-    for (const line of [...lines, ...notes]) list.append(element("li", line));
-    host.replaceChildren(list);
-  }
-
   $("#migration-preview")?.addEventListener("click", (event) => guarded(event.currentTarget, async () => {
     plan = null;
     commitButton.disabled = true;
@@ -133,21 +121,22 @@ export function initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmActi
     if (!backup && !file) { $("#migration-plan").textContent = "请选择升级前备份或上传数据库文件。"; return; }
     if (backup && file) { $("#migration-plan").textContent = "备份与上传文件只能二选一。"; return; }
     $("#migration-plan").textContent = "正在预检…";
-    const { data } = backup
-      ? await apiPost("migration/preview-backup", { backup })
-      : await apiUpload("migration/preview", file);
-    plan = data;
-    showPlan(data);
+    plan = backup
+      ? await preparePlan("backup.import_database", { backup })
+      : await prepareUploadPlan("backup.import_database", file);
+    const list = element("ul");
+    for (const line of describePlan(plan).split("\n").slice(1)) list.append(element("li", line));
+    $("#migration-plan").replaceChildren(list);
     commitButton.disabled = false;
   }));
 
   commitButton?.addEventListener("click", () => guarded(commitButton, async () => {
     if (!plan) return;
     const confirmed = await confirmAction(
-      `将用所选数据库替换当前插件数据（${plan.scopes} 个群）。\n会先自动备份当前数据库；迁移失败时自动还原。继续吗？`,
+      `${describePlan(plan)}\n继续吗？`,
     );
     if (!confirmed) return;
-    const { data } = await apiPost("migration/commit", { preview_id: plan.preview_id });
+    const data = await commitPlan(plan);
     plan = null;
     $("#migration-plan").textContent = `迁移完成。导入前的数据已备份为 ${data.backup}。请刷新页面读取新数据。`;
     showNotice("迁移完成，请刷新页面。");

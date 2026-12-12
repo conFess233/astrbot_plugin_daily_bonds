@@ -79,26 +79,13 @@ class RetentionService:
                     "DELETE FROM cooldowns WHERE last_command_at<=?",
                     (cooldown_cutoff,),
                 )
-                deleted["web_request_dedup"] = self._delete(
+                deleted["plans"] = self._delete(
                     db,
-                    "DELETE FROM web_request_dedup WHERE created_at<=?",
-                    (dedupe_cutoff,),
+                    # 已提交的计划留到过期，供网络中断后重放；中断的提交最多保留去重期。
+                    "DELETE FROM plans WHERE (expires_at<=? AND state<>'committing') OR created_at<=?",
+                    (now, dedupe_cutoff),
                 )
-                deleted["web_admin_dedup"] = self._delete(
-                    db,
-                    "DELETE FROM web_admin_dedup WHERE created_at<=?",
-                    (dedupe_cutoff,),
-                )
-                deleted["web_admin_preflights"] = self._delete(
-                    db,
-                    "DELETE FROM web_admin_preflights WHERE expires_at<=? OR consumed_at IS NOT NULL",
-                    (now,),
-                )
-                deleted["web_admin_action_preflights"] = self._delete(
-                    db,
-                    "DELETE FROM web_admin_action_preflights WHERE expires_at<=? OR consumed_at IS NOT NULL",
-                    (now,),
-                )
+                live_plans = {str(row[0]) for row in db.execute("SELECT id FROM plans")}
                 expired_jobs = [
                     (str(row["id"]), str(row["kind"]))
                     for row in db.execute(
@@ -178,6 +165,7 @@ class RetentionService:
                 expired_jobs, tracked_job_ids, history_cutoff
             )
             self._remove_media_files(media_paths)
+            self._remove_stale_stages(live_plans, now - 3600)
         deleted["avatar_cache"] = _prune_files(
             self.data_root / "avatars",
             int(global_config["resources"]["avatar_cache_max_entries"]),
@@ -189,6 +177,26 @@ class RetentionService:
         )
         self.storage.optimize()
         return deleted
+
+    def _remove_stale_stages(self, live_plans: set[str], cutoff: int) -> None:
+        """清理已删除计划的暂存目录，以及进程被强制结束时留下的上传临时文件。"""
+
+        staging = self.data_root / "staging"
+        for name in ("plans", "incoming", "migration"):
+            root = staging / name
+            if not root.is_dir() or root.is_symlink():
+                continue
+            for child in root.iterdir():
+                try:
+                    # 刚创建、可能尚未登记的留给下次。
+                    if child.name in live_plans or child.stat().st_mtime > cutoff:
+                        continue
+                    if child.is_file() or child.is_symlink():
+                        child.unlink()
+                    else:
+                        self._remove_child_directory(root, child.name)
+                except OSError:
+                    continue
 
     def _remove_expired_job_artifacts(
         self,

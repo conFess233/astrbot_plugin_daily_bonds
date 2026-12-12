@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import time
-import uuid
+from collections.abc import Mapping
 from typing import Any
 
 try:
@@ -16,6 +16,15 @@ except ModuleNotFoundError:
     aiohttp = None  # type: ignore[assignment]
 
 from ...models.errors import InvalidInputError, StorageError
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from ..storage import SQLiteStorage
 from .core import _fetch_limited, _validate_image_url
 from .ingest import (
@@ -44,11 +53,15 @@ class CatalogSyncService:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
         self.media_root = storage.database_path.parent / "media"
-        self._plans: dict[str, dict[str, Any]] = {}
-        self._lock = asyncio.Lock()
         self._remote_cache: tuple[int, dict[str, Any]] | None = None
 
-    async def check(self, *, actor: str, force: bool = False) -> dict[str, Any]:
+    def plan_kinds(self) -> list[PlanKind]:
+        return [PlanKind("catalog.sync", self.prepare, run=self.commit)]
+
+    async def prepare(
+        self, _context: PlanContext, params: Mapping[str, Any]
+    ) -> PlanDraft:
+        force = params.get("force") is True
         now = int(time.time())
         if not force and self._remote_cache and now - self._remote_cache[0] < 300:
             remote = self._remote_cache[1]
@@ -61,116 +74,101 @@ class CatalogSyncService:
                 raise ValueError("读取仓库角色配置失败，请稍后重试。") from exc
             self._remote_cache = (now, remote)
         items = await asyncio.to_thread(self._compare, remote)
-        token = str(uuid.uuid4())
-        self._plans[token] = {
-            "actor": actor,
-            "remote": remote,
-            "items": items,
-            "expires": now + 600,
-        }
-        self._plans = {
-            key: value for key, value in self._plans.items() if value["expires"] >= now
-        }
-        public = [
-            {
-                key: value
-                for key, value in item.items()
-                if key not in {"source", "revision"}
-            }
-            for item in items
+        actionable = [
+            item for item in items if item["status"] in {"new", "update", "conflict"}
         ]
-        return {
-            "preview_id": token,
-            "commit_sha": remote["commit_sha"],
-            "items": public,
-            "unavailable": bool(remote.get("unavailable")),
-            "updates": sum(
-                item["status"] in {"new", "update", "conflict"} for item in items
+        return PlanDraft(
+            summary=summarize(
+                "同步仓库角色配置",
+                subjects=[
+                    {
+                        "role": "仓库版本",
+                        "id": remote["commit_sha"],
+                        "name": _REPOSITORY,
+                    }
+                ],
+                changes=[change("可同步项目", 0, len(actionable))],
             ),
-            "expires_at": now + 600,
-        }
+            data={"commit_sha": remote["commit_sha"], "items": actionable},
+            details={
+                "commit_sha": remote["commit_sha"],
+                "items": [
+                    {
+                        key: value
+                        for key, value in item.items()
+                        if key not in {"source", "revision"}
+                    }
+                    for item in items
+                ],
+                "unavailable": bool(remote.get("unavailable")),
+                "updates": len(actionable),
+            },
+        )
 
-    async def commit(self, payload: dict[str, Any], *, actor: str) -> dict[str, Any]:
-        token = payload.get("preview_id")
-        if not isinstance(token, str):
-            raise InvalidInputError("请先检查仓库更新。")
-        plan = self._plans.get(token)
-        if plan is None or plan["actor"] != actor or plan["expires"] < int(time.time()):
-            raise ValueError("同步预览已过期，请重新检查。")
-        requested_characters = payload.get("characters", [])
-        requested_pools = payload.get("pools", [])
-        if (
-            not isinstance(requested_characters, list)
-            or not isinstance(requested_pools, list)
-            or any(
-                not isinstance(value, str)
-                for value in requested_characters + requested_pools
-            )
-        ):
-            raise ValueError("请选择要同步的角色和角色池。")
-        if len(set(requested_characters)) != len(requested_characters) or len(
-            set(requested_pools)
-        ) != len(requested_pools):
-            raise ValueError("同步选择包含重复 ID。")
+    async def commit(
+        self, context: PlanContext, plan: dict[str, Any], choices: Mapping[str, Any]
+    ) -> PlanOutcome:
+        requested: dict[str, list[str]] = {}
+        for kind, key in (("character", "characters"), ("pool", "pools")):
+            values = choices.get(key, [])
+            if not isinstance(values, list) or any(
+                not isinstance(value, str) for value in values
+            ):
+                raise ValueError("请选择要同步的角色和角色池。")
+            if len(set(values)) != len(values):
+                raise ValueError("同步选择包含重复 ID。")
+            requested[kind] = values
         chosen = {
-            (kind, identifier)
-            for kind, values in (
-                ("character", requested_characters),
-                ("pool", requested_pools),
-            )
-            for identifier in values
+            (kind, value) for kind, values in requested.items() for value in values
         }
         options = {(item["kind"], item["id"]): item for item in plan["items"]}
-        if not chosen or any(
-            key not in options
-            or options[key]["status"] not in {"new", "update", "conflict"}
-            for key in chosen
-        ):
+        if not chosen or not chosen <= options.keys():
             raise ValueError("同步选择为空或包含无效项目。")
-        async with self._lock:
-            if self._plans.get(token) is not plan:
-                raise ValueError("同步预览已被使用，请重新检查。")
-            await asyncio.to_thread(self._validate_dependencies, chosen, options)
-            selected = [options[key] for key in sorted(chosen)]
-            try:
-                images = await self._download_images(selected)
-            except (ValueError, StorageError):
-                raise
-            except Exception as exc:
-                raise ValueError(
-                    "所选角色图片下载失败，整批未写入，请稍后重试。"
-                ) from exc
-            await asyncio.to_thread(
-                self._commit_selected,
-                selected,
-                chosen,
-                options,
-                images,
-                plan,
-                actor,
-                requested_characters,
-                requested_pools,
-            )
-            self._plans.pop(token, None)
-            return {
-                "commit_sha": plan["remote"]["commit_sha"],
-                "characters": len(requested_characters),
-                "pools": len(requested_pools),
+        await asyncio.to_thread(self._validate_dependencies, chosen, options)
+        selected = [options[key] for key in sorted(chosen)]
+        try:
+            images = await self._download_images(selected)
+        except (ValueError, StorageError):
+            raise
+        except Exception as exc:
+            raise ValueError("所选角色图片下载失败，整批未写入，请稍后重试。") from exc
+        outcome = PlanOutcome(
+            {
+                "commit_sha": plan["commit_sha"],
+                "characters": len(requested["character"]),
+                "pools": len(requested["pool"]),
                 "images_added": len(images),
-            }
+            },
+            AuditEntry(
+                "catalog.sync",
+                "catalog",
+                plan["commit_sha"],
+                {"characters": requested["character"], "pools": requested["pool"]},
+            ),
+        )
+        await asyncio.to_thread(
+            self._commit_selected,
+            context,
+            selected,
+            chosen,
+            options,
+            images,
+            plan,
+            outcome,
+        )
+        return outcome
 
     def _commit_selected(
         self,
-        selected,
-        chosen,
-        options,
-        images,
-        plan,
-        actor,
-        requested_characters,
-        requested_pools,
-    ):
-        now = int(time.time())
+        context: PlanContext,
+        selected: list[dict[str, Any]],
+        chosen: set[tuple[str, str]],
+        options: dict[tuple[str, str], dict[str, Any]],
+        images: dict[str, MediaItem],
+        plan: dict[str, Any],
+        outcome: PlanOutcome,
+    ) -> None:
+        now = context.now
         with self.storage.transaction() as db:
             for item in selected:
                 table = "characters" if item["kind"] == "character" else "pools"
@@ -194,27 +192,11 @@ class CatalogSyncService:
                     db,
                     item["kind"],
                     item["source"],
-                    plan["remote"]["commit_sha"],
+                    plan["commit_sha"],
                     now,
                     overwrite=True,
                 )
-            db.execute(
-                "INSERT INTO web_admin_audit(id,actor_username,action,entity_kind,entity_id,request_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    str(uuid.uuid4()),
-                    actor,
-                    "catalog.sync",
-                    "catalog",
-                    plan["remote"]["commit_sha"],
-                    str(uuid.uuid4()),
-                    "",
-                    json.dumps(
-                        {"characters": requested_characters, "pools": requested_pools},
-                        ensure_ascii=False,
-                    ),
-                    now,
-                ),
-            )
+            context.finish(db, outcome)
 
     async def _fetch_remote(self) -> dict[str, Any]:
         if aiohttp is None:

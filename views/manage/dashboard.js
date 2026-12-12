@@ -124,7 +124,7 @@ export async function loadDashboard(scope = scopeId) {
   scopeId = scope;
   const current = ++sequence;
   try {
-    const { data } = await apiGet("dashboard", { days, ...(scopeId ? { scope_id: scopeId } : {}) });
+    const { data } = await apiGet("diagnostics/dashboard", { days, ...(scopeId ? { scope_id: scopeId } : {}) });
     if (current !== sequence) return;
     renderTiles(data.totals);
     renderTrend(data.trend);

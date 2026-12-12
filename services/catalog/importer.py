@@ -6,13 +6,21 @@ import asyncio
 import hashlib
 import json
 import re
-import shutil
-import uuid
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ...models.errors import InvalidInputError, StorageError
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from ..storage import SQLiteStorage
 from . import package
 from .ingest import (
@@ -30,26 +38,65 @@ from .safe_fetch import (
     _SafeImageFetcher,
 )
 
+_PLAN_TTL_SECONDS = 86400
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
 class CatalogImportService:
     def __init__(self, storage: SQLiteStorage, data_root: Path) -> None:
         self.storage = storage
-        self.data_root = data_root
-        self.job_root = data_root / "jobs"
-        self.staging_root = data_root / "staging" / "imports"
         self.media_root = data_root / "media"
 
-    async def preview_file(
-        self,
-        source: Path,
-        *,
-        actor: str,
-        now: int,
-        limits: dict[str, int],
-        timeout: float,
+    def plan_kinds(self) -> list[PlanKind]:
+        return [PlanKind("catalog.import", self.prepare, run=self.commit)]
+
+    async def prepare(
+        self, context: PlanContext, _params: Mapping[str, Any]
+    ) -> PlanDraft:
+        if context.upload is None:
+            raise ValueError("请选择 JSON 或 ZIP 角色包。")
+        config, _revision = await asyncio.to_thread(self.storage.get_settings)
+        plan = await self._read_source(
+            context.upload,
+            context.stage,
+            limits=config["resources"],
+            timeout=float(config["resources"]["http_timeout_seconds"]),
+        )
+        counts = self._summary(plan)
+        return PlanDraft(
+            summary=summarize(
+                "导入角色包",
+                subjects=[
+                    {
+                        "role": "角色包",
+                        "id": plan["pack_id"],
+                        "name": plan["pack_version"],
+                    }
+                ],
+                changes=[
+                    change("新增或更新的角色", 0, counts["characters_valid"]),
+                    change("图片", 0, counts["images_staged"]),
+                ],
+                notes=[
+                    f"{counts['characters_conflict']} 个角色已存在，需选择跳过或更新。",
+                    f"{counts['characters_invalid']} 个角色无效，不会导入。",
+                ],
+            ),
+            data=plan,
+            details={
+                "pack_id": plan["pack_id"],
+                "pack_version": plan["pack_version"],
+                **counts,
+                "items": self._public_items(plan),
+            },
+            ttl=_PLAN_TTL_SECONDS,
+        )
+
+    async def _read_source(
+        self, source: Path, stage: Path, *, limits: dict[str, int], timeout: float
     ) -> dict[str, Any]:
+        """校验清单与全部图片，把图片放进暂存目录；不修改角色目录。"""
+
         max_bytes = int(limits["import_max_bytes"])
         max_entries = int(limits["import_max_entries"])
         max_expanded = int(limits["import_max_expanded_bytes"])
@@ -62,15 +109,13 @@ class CatalogImportService:
         ):
             raise ValueError("导入文件为空或超过配置的压缩/JSON 字节限制")
         archive: zipfile.ZipFile | None = None
-        job_id = str(uuid.uuid4())
-        stage = self.staging_root / job_id
         stage.mkdir(parents=True, exist_ok=False)
         try:
             manifest, members, archive = await asyncio.to_thread(
                 package.read_package, source, max_bytes, max_entries, max_expanded
             )
             if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
-                raise ValueError("manifest 必须schema_version=1 JSON 对象")
+                raise ValueError("清单必须是 schema_version 为 1 的 JSON 对象。")
             pack_id = package.text(manifest.get("pack_id"), "pack_id", 128)
             pack_version = package.text(
                 manifest.get("pack_version"), "pack_version", 128
@@ -78,7 +123,7 @@ class CatalogImportService:
             pools_raw = manifest.get("pools")
             characters_raw = manifest.get("characters")
             if not isinstance(pools_raw, list) or not isinstance(characters_raw, list):
-                raise InvalidInputError("manifest 必须包含 pools characters 数组")
+                raise InvalidInputError("清单必须包含 pools 与 characters 数组。")
             if len(pools_raw) + len(characters_raw) > max_entries:
                 raise ValueError("目录项目数超import_max_entries")
 
@@ -152,15 +197,11 @@ class CatalogImportService:
                             if declared_mime is not None and not _mime_matches(
                                 declared_mime, mime_type
                             ):
-                                raise ValueError(
-                                    "declared image MIME type does not match its content"
-                                )
+                                raise ValueError("图片声明的格式与实际内容不符")
                             if image.get("source_url") and not _mime_matches(
                                 response_mime, mime_type
                             ):
-                                raise ValueError(
-                                    "URL response MIME type does not match the decoded image"
-                                )
+                                raise ValueError("图片网址返回的格式与实际内容不符")
                             for key, actual in (
                                 ("width", width),
                                 ("height", height),
@@ -223,39 +264,13 @@ class CatalogImportService:
                 "pack_version": pack_version,
                 "pools": pool_rows,
                 "characters": planned_characters,
-                "created_at": now,
                 "image_count": image_total,
             }
             for item in planned_characters:
                 if item.get("valid"):
                     item["_pack_id"] = pack_id
                     item["_pack_version"] = pack_version
-            plan_bytes = json.dumps(
-                plan,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
-            plan_hash = hashlib.sha256(plan_bytes).hexdigest()
-            plan_path = stage / "plan.json"
-            await asyncio.to_thread(write_content, plan_path, plan_bytes)
-            summary = self._summary(plan)
-            report = {"summary": summary, "items": self._public_items(plan)}
-            await asyncio.to_thread(
-                self._save_import_preview, job_id, actor, plan_hash, report, now
-            )
-            return {
-                "job_id": job_id,
-                "pack_id": pack_id,
-                "pack_version": pack_version,
-                **summary,
-                "items": report["items"],
-                "expires_at": now + 86400,
-            }
-        except Exception:
-            await asyncio.to_thread(shutil.rmtree, stage, ignore_errors=True)
-            raise
+            return plan
         finally:
             if archive is not None:
                 await asyncio.to_thread(archive.close)
@@ -371,93 +386,36 @@ class CatalogImportService:
                     item["status_before_commit"] = item.pop("status")
                     item.pop("deleted_id", None)
 
-    def _save_import_preview(self, job_id, actor, plan_hash, report, now):
-        with self.storage.transaction() as db:
-            db.execute(
-                "INSERT INTO maintenance_jobs(id,kind,actor,state,expected_revision,staged_manifest_hash,report_json,created_at,expires_at) VALUES(?,'import',?,'ready',?,?,?,?,?)",
-                (
-                    job_id,
-                    actor,
-                    "catalog",
-                    plan_hash,
-                    json.dumps(report, ensure_ascii=False),
-                    now,
-                    now + 86400,
-                ),
-            )
-
     def commit(
-        self, payload: dict[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
-        job_id = package.text(payload.get("job_id"), "job_id", 64)
-        request_id = package.text(payload.get("request_id"), "request_id", 128)
-        conflicts = payload.get("conflicts", {})
+        self,
+        context: PlanContext,
+        plan: dict[str, Any],
+        choices: Mapping[str, Any],
+    ) -> PlanOutcome:
+        """逐角色提交，每个角色一个事务；中断后再次提交会跳过已完成的角色。"""
+
+        conflicts = choices.get("conflicts", {})
         if (
             not isinstance(conflicts, dict)
             or len(conflicts) > 5000
             or any(value not in {"skip", "update"} for value in conflicts.values())
         ):
-            raise ValueError("conflicts 必须是角ID skip/update 的映射")
-        image_strategy = payload.get("image_strategy", "append")
+            raise ValueError("conflicts 必须是角色 ID 到 skip 或 update 的映射。")
+        image_strategy = choices.get("image_strategy", "append")
         if image_strategy not in {"append", "replace"}:
-            raise ValueError("image_strategy 只能append replace")
-        digest = hashlib.sha256(
-            json.dumps(
-                {
-                    "job_id": job_id,
-                    "conflicts": conflicts,
-                    "image_strategy": image_strategy,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode()
-        ).hexdigest()
-        with self.storage.transaction() as db:
-            previous = db.execute(
-                "SELECT request_hash,response_json FROM web_admin_dedup WHERE actor_username=? AND endpoint='imports/commit' AND request_id=?",
-                (actor, request_id),
-            ).fetchone()
-            if previous:
-                if previous["request_hash"] != digest:
-                    raise StorageError("request_id 已用于不同导入提交")
-                return json.loads(previous["response_json"])
-            job = db.execute(
-                "SELECT * FROM maintenance_jobs WHERE id=? AND kind='import' AND actor=?",
-                (job_id, actor),
-            ).fetchone()
-            if job is None or int(job["expires_at"]) < now:
-                raise StorageError("导入作业不存在或已过期")
-            if job["state"] not in {"ready", "committing"}:
-                raise StorageError("导入作业已经终止提交，需重新预检")
-            if job["state"] == "ready":
-                db.execute(
-                    "UPDATE maintenance_jobs SET state='committing' WHERE id=? AND state='ready'",
-                    (job_id,),
-                )
-        stage = self.staging_root / job_id
-        plan_path = stage / "plan.json"
-        try:
-            plan_bytes = plan_path.read_bytes()
-        except OSError as exc:
-            raise StorageError("导入暂存文件已丢失，请重新预检") from exc
-        if hashlib.sha256(plan_bytes).hexdigest() != job["staged_manifest_hash"]:
-            raise StorageError("导入预检清单哈希校验失败")
-        plan = json.loads(plan_bytes)
-        report = json.loads(job["report_json"])
-        results = report.get("results", {})
-        # Pools are inserted only when absent. Existing pools and their local mappings remain administrator-owned.
+            raise ValueError("image_strategy 只能是 append 或 replace。")
+        results = context.progress
+        # 角色池只在不存在时新建；已有角色池及其成员属于管理员。
         for pool in plan["pools"]:
             if pool.get("status") in {"invalid", "blocked_conflict"}:
                 continue
+            key = f"pool:{pool['id']}"
             with self.storage.transaction() as db:
-                key = f"pool:{pool['id']}"
                 if seed_pool(db, pool["id"], pool["name"], pool["mode"], builtin=False):
                     results[key] = {"status": "created"}
                 else:
                     results.setdefault(key, {"status": "kept_existing"})
-                self._save_report(db, job_id, report, results)
-
+                context.save_progress(db)
         for item in plan["characters"]:
             character_id = item.get("id")
             if not item.get("valid"):
@@ -466,94 +424,38 @@ class CatalogImportService:
                     "status": "invalid",
                     "errors": item.get("errors", []),
                 }
-                self._write_report(job_id, report, results)
                 continue
             key = f"character:{character_id}"
-            if key in results and results[key].get("status") in {
-                "created",
-                "updated",
-                "skipped",
-                "revision_conflict",
-                "blocked_deleted_id",
-            }:
+            if key in results:
                 continue
-            decision = (
-                conflicts.get(character_id, "skip")
-                if item.get("status_before_commit") == "conflict"
-                else "update"
-            )
-            if item.get("status_before_commit") == "blocked_deleted_id":
+            before = item.get("status_before_commit")
+            if before == "blocked_deleted_id":
                 results[key] = {"id": character_id, "status": "blocked_deleted_id"}
-                self._write_report(job_id, report, results)
-                continue
-            if item.get("status_before_commit") == "conflict" and decision == "skip":
+            elif before == "conflict" and conflicts.get(character_id) != "update":
                 results[key] = {"id": character_id, "status": "skipped"}
-                self._write_report(job_id, report, results)
-                continue
-            try:
-                result = self._commit_character(
-                    job_id, item, image_strategy, now, report, results
-                )
-                results[key] = {"id": character_id, **result}
-            except StorageError as exc:
-                results[key] = {
-                    "id": character_id,
-                    "status": "revision_conflict",
-                    "message": str(exc),
-                }
-                self._write_report(job_id, report, results)
-
-        summary = self._result_summary(plan, results)
-        response = {"job_id": job_id, **summary, "results": results}
-        with self.storage.transaction() as db:
-            db.execute(
-                "UPDATE maintenance_jobs SET state='completed',report_json=? WHERE id=?",
-                (
-                    json.dumps(
-                        {
-                            "summary": summary,
-                            "items": self._public_items(plan),
-                            "results": results,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    job_id,
-                ),
-            )
-            db.execute(
-                "INSERT INTO web_admin_dedup(actor_username,endpoint,request_id,request_hash,response_json,created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    actor,
-                    "imports/commit",
-                    request_id,
-                    digest,
-                    json.dumps(response, ensure_ascii=False),
-                    now,
-                ),
-            )
-        return response
-
-    def get_job(self, job_id: str, *, actor: str) -> dict[str, Any] | None:
-        with self.storage.read() as db:
-            row = db.execute(
-                "SELECT id,kind,state,report_json,created_at,expires_at FROM maintenance_jobs WHERE id=? AND actor=?",
-                (job_id, actor),
-            ).fetchone()
-        if row is None:
-            return None
-        data = dict(row)
-        data["report"] = json.loads(data.pop("report_json"))
-        return data
+            else:
+                try:
+                    self._commit_character(context, item, image_strategy)
+                except StorageError as exc:
+                    results[key] = {
+                        "id": character_id,
+                        "status": "revision_conflict",
+                        "message": str(exc),
+                    }
+        counts = self._result_summary(plan, results)
+        return PlanOutcome(
+            {**counts, "results": results},
+            AuditEntry(
+                "catalog.import",
+                "catalog",
+                plan["pack_id"],
+                {"pack_version": plan["pack_version"], **counts},
+            ),
+        )
 
     def _commit_character(
-        self,
-        job_id: str,
-        item: dict[str, Any],
-        image_strategy: str,
-        now: int,
-        report: dict[str, Any],
-        results: dict[str, Any],
-    ) -> dict[str, Any]:
+        self, context: PlanContext, item: dict[str, Any], image_strategy: str
+    ) -> None:
         character_id = item["id"]
         provenance = {
             **item.get("provenance", {}),
@@ -572,7 +474,12 @@ class CatalogImportService:
         }
         with self.storage.transaction() as db:
             for image in item["images"]:
-                store_media(db, self.media_root, self._media_item(job_id, image), now)
+                store_media(
+                    db,
+                    self.media_root,
+                    self._media_item(context.stage, image),
+                    context.now,
+                )
             written = write_character(
                 db,
                 CharacterEntry(
@@ -589,7 +496,8 @@ class CatalogImportService:
                 images="append" if image_strategy == "append" else "replace",
                 pools="match",
             )
-            result = {
+            context.progress[f"character:{character_id}"] = {
+                "id": character_id,
                 "status": "created" if written.created else "updated",
                 "revision": written.revision,
                 "images": len(written.image_hashes),
@@ -597,17 +505,11 @@ class CatalogImportService:
                 "removed_pools": list(written.removed_pools),
                 "unresolved_pool_ids": list(written.unresolved_pools),
             }
-            results[f"character:{character_id}"] = {"id": character_id, **result}
-            self._save_report(db, job_id, report, results)
-            return result
+            context.save_progress(db)
 
-    def _media_item(self, job_id: str, image: dict[str, Any]) -> MediaItem:
-        staged = (
-            self.staging_root
-            / job_id
-            / "images"
-            / f"{image['sha256']}.{image['extension']}"
-        )
+    @staticmethod
+    def _media_item(stage: Path, image: dict[str, Any]) -> MediaItem:
+        staged = stage / "images" / f"{image['sha256']}.{image['extension']}"
         if not staged.is_file():
             raise StorageError("角色素材暂存文件缺失，请重新预检。")
         return MediaItem(
@@ -680,18 +582,3 @@ class CatalogImportService:
                 for key, value in results.items()
             ),
         }
-
-    def _save_report(
-        self, db: Any, job_id: str, report: dict[str, Any], results: dict[str, Any]
-    ) -> None:
-        report["results"] = results
-        db.execute(
-            "UPDATE maintenance_jobs SET report_json=? WHERE id=?",
-            (json.dumps(report, ensure_ascii=False), job_id),
-        )
-
-    def _write_report(
-        self, job_id: str, report: dict[str, Any], results: dict[str, Any]
-    ) -> None:
-        with self.storage.transaction() as db:
-            self._save_report(db, job_id, report, results)

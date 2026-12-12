@@ -1,5 +1,5 @@
 // 数据与备份模块：按群查询、周期重置、角色包导入预检与备份恢复映射。
-import { $, apiPost, bridge, showNotice, state } from "./app.js";
+import { $, bridge, describePlan, preparePlan, showNotice, state } from "./app.js";
 
 export function dataTable(records, columns) {
   const table = document.createElement("table"); table.className = "data-table";
@@ -33,30 +33,17 @@ export function clearPeriodResetPlan() {
   $("#period-reset-confirm").disabled = true;
 }
 
-const resetModeLabels = { wife: "老婆", husband: "老公", member: "娶群友", all: "全部玩法" };
-
-function periodResetSummary(plan) {
-  const mode = resetModeLabels[$("#period-reset-mode").value];
-  const scope = state.scopes.find((item) => String(item.id) === String(plan.scope_id));
-  const group = scope ? `群 ${scope.group_id}` : `群作用域 ${plan.scope_id}`;
-  if (plan.action === "period_reset_relations") {
-    return `${group} · ${mode}\n当前周期：${plan.before.period_id}\n将结束 ${plan.before.active_relationships} 段关系（普通 ${plan.before.normal_relationships}，抢夺槽位 ${plan.before.steal_slot_relationships}，指定槽位 ${plan.before.designated_relationships || 0}）。\n保留 ${plan.before.pending_invites_retained} 个待处理赠送、每日计数、历史和统计。`;
-  }
-  return `${group} · ${mode}\n当前周期：${plan.before.period_id}\n将清零 ${plan.before.counter_rows} 条每日计数记录（含普通抽取、指定抽取与抢夺计数）。\n保留关系、待处理赠送、历史和统计。`;
-}
-
 export async function previewPeriodReset(action) {
   clearPeriodResetPlan();
   try {
     if (!$("#data-scope").value) throw new Error("请先选择群作用域。");
-    const result = await apiPost("admin/preview", {
-      action,
-      scope_id: Number($("#data-scope").value),
+    const plan = await preparePlan(`members.${action}`, {
+      scope_id: $("#data-scope").value,
       mode: $("#period-reset-mode").value,
     });
-    state.periodResetPlan = result.data;
+    state.periodResetPlan = plan;
     $("#period-reset-dialog-title").textContent = action === "period_reset_relations" ? "确认重置关系" : "确认重置每日数据";
-    $("#period-reset-summary").textContent = periodResetSummary(result.data);
+    $("#period-reset-summary").textContent = describePlan(plan);
     $("#period-reset-confirm").disabled = false;
     $("#period-reset-dialog").showModal();
   } catch (error) {
@@ -146,7 +133,7 @@ export function renderMaintenanceJob(data, title) {
   const host = $("#maintenance-report");
   host.replaceChildren();
   const summary = document.createElement("p");
-  summary.textContent = `${title} · 作业 ${data.job_id} · ${data.bytes ?? ""} bytes · SHA-256 ${data.sha256 ?? ""}`;
+  summary.textContent = data.download ? `${title} · ${data.bytes} 字节 · SHA-256 ${data.sha256}` : title;
   host.append(summary);
   if (data.download) {
     const button = document.createElement("button");

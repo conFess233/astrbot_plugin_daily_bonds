@@ -10,34 +10,50 @@ import json
 import re
 import shutil
 import sqlite3
-import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ..models.errors import InvalidInputError, StorageError
+from .plans import (
+    After,
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    summarize,
+)
 from .schema import BASELINE_VERSION
 from .storage import SQLiteStorage
 
 _PLAN_TTL_SECONDS = 1800
 _BACKUP_NAME = re.compile(r"pre-(?:migration|import)-[\w.-]+\.sqlite3")
 
+_COUNT_QUERIES = {
+    "scopes": "SELECT COUNT(*) FROM scopes",
+    "active_relationships": "SELECT COUNT(*) FROM relationships WHERE state='active'",
+    "characters": "SELECT COUNT(*) FROM characters WHERE deleted_at IS NULL",
+}
+
 
 class MigrationService:
-    def __init__(
-        self,
-        storage: SQLiteStorage,
-        on_replaced: Callable[[], None] | None = None,
-    ) -> None:
+    def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
-        self.on_replaced = on_replaced
-        self.data_root = storage.database_path.parent
-        self.backup_dir = self.data_root / "backups"
-        self.staging_dir = self.data_root / "staging" / "migration"
-        self._plans: dict[str, dict[str, Any]] = {}
-        self._lock = threading.Lock()
+        self.backup_dir = storage.database_path.parent / "backups"
+
+    def plan_kinds(self, after_import: After) -> list[PlanKind]:
+        return [
+            PlanKind(
+                "backup.import_database",
+                self.prepare,
+                run=self.commit,
+                after=after_import,
+            )
+        ]
 
     def overview(self) -> dict[str, Any]:
         with self.storage.read() as db:
@@ -71,62 +87,66 @@ class MigrationService:
             "backups": backups,
         }
 
-    def preview(
-        self,
-        *,
-        actor: str,
-        upload: Path | None = None,
-        backup_name: str | None = None,
-        now: int,
-    ) -> dict[str, Any]:
+    def prepare(self, context: PlanContext, params: Mapping[str, Any]) -> PlanDraft:
         """复制来源到暂存区并检查；不修改当前数据。"""
 
-        if (upload is None) == (backup_name is None):
+        backup_name = params.get("backup")
+        if (context.upload is None) == (backup_name is None):
             raise InvalidInputError("请上传数据库文件或选择一个升级前备份。")
-        if backup_name is not None:
-            if not _BACKUP_NAME.fullmatch(backup_name):
+        if context.upload is not None:
+            source = context.upload
+        else:
+            if not isinstance(backup_name, str) or not _BACKUP_NAME.fullmatch(
+                backup_name
+            ):
                 raise InvalidInputError("备份文件名无效。")
             source = self.backup_dir / backup_name
             if not source.is_file():
                 raise InvalidInputError("所选备份不存在。")
-        else:
-            source = upload
-        self._expire(now)
-        self.staging_dir.mkdir(parents=True, exist_ok=True)
-        plan_id = uuid.uuid4().hex
-        staged = self.staging_dir / f"{plan_id}.sqlite3"
+        context.stage.mkdir(parents=True, exist_ok=False)
+        staged = context.stage / "state.sqlite3"
         shutil.copyfile(source, staged)
-        try:
-            summary = self._inspect(staged)
-        except Exception:
-            staged.unlink(missing_ok=True)
-            raise
-        with self._lock:
-            self._plans[plan_id] = {
-                "actor": actor,
-                "path": staged,
-                "created_at": now,
-                "summary": summary,
+        details = self._inspect(staged)
+        with self.storage.read() as db:
+            current = {
+                key: int(db.execute(sql).fetchone()[0])
+                for key, sql in _COUNT_QUERIES.items()
             }
-        return {"preview_id": plan_id, **summary}
+        return PlanDraft(
+            summary=summarize(
+                "导入数据库文件",
+                changes=[
+                    change("群", current["scopes"], details["scopes"]),
+                    change(
+                        "当前关系",
+                        current["active_relationships"],
+                        details["active_relationships"],
+                    ),
+                    change("角色", current["characters"], details["characters"]),
+                ],
+                notes=[
+                    f"数据库版本 v{details['version']}，导入后为 v{details['target_version']}。",
+                    "会替换当前全部数据；导入前自动备份，失败时自动还原。",
+                ],
+            ),
+            data=details,
+            details=details,
+            ttl=_PLAN_TTL_SECONDS,
+        )
 
-    def commit(self, plan_id: str, *, actor: str, now: int) -> dict[str, Any]:
+    def commit(
+        self, context: PlanContext, plan: dict[str, Any], _choices: Mapping[str, Any]
+    ) -> PlanOutcome:
         """备份当前数据库后替换为暂存库，并在重新打开时执行迁移；失败时还原。"""
 
-        with self._lock:
-            plan = self._plans.get(plan_id)
-            if plan is None or plan["actor"] != actor:
-                raise InvalidInputError("迁移预检已失效，请重新选择文件。")
-            if now - plan["created_at"] > _PLAN_TTL_SECONDS:
-                self._discard(plan_id)
-                raise InvalidInputError("迁移预检已超时，请重新选择文件。")
-            self._plans.pop(plan_id)
-        staged: Path = plan["path"]
+        staged, now = context.stage / "state.sqlite3", context.now
+        if not staged.is_file():
+            raise StorageError("暂存的数据库文件已丢失，请重新选择。")
         live = self.storage.database_path
         stamp = datetime.fromtimestamp(now, UTC).strftime("%Y%m%d-%H%M%S")
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         backup = self.backup_dir / f"pre-import-{stamp}.sqlite3"
-        aside = live.with_name(f"{live.name}.replaced-{plan_id}")
+        aside = live.with_name(f"{live.name}.replaced-{context.plan_id}")
         with self.storage._lock:
             destination = sqlite3.connect(backup)
             try:
@@ -140,7 +160,8 @@ class MigrationService:
                     live.with_name(live.name + suffix).unlink(missing_ok=True)
                 live.replace(aside)
                 moved = True
-                shutil.move(str(staged), live)
+                # 复制而不是移动：失败还原后仍可用同一计划重试。
+                shutil.copyfile(staged, live)
                 self.storage.open()
             except Exception as exc:
                 self.storage.close()
@@ -159,26 +180,39 @@ class MigrationService:
                 )
                 .fetchone()
             )
-            self.storage._connection().execute(
-                "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    str(uuid.uuid4()),
-                    "manual_import",
-                    int(plan["summary"]["version"]),
-                    int(plan["summary"]["target_version"]),
-                    json.dumps(
-                        {"actor": actor, "backup": backup.name}, ensure_ascii=False
-                    ),
-                    now,
+            result = {
+                "restored": True,
+                "backup": backup.name,
+                "report": json.loads(report[0]) if report else None,
+            }
+            outcome = PlanOutcome(
+                result,
+                AuditEntry(
+                    "database.import",
+                    "database",
+                    context.plan_id,
+                    {"backup": backup.name},
                 ),
             )
-        if self.on_replaced is not None:
-            self.on_replaced()
-        return {
-            "restored": True,
-            "backup": backup.name,
-            "report": json.loads(report[0]) if report else None,
-        }
+            with self.storage.transaction() as db:
+                db.execute(
+                    "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,?)",
+                    (
+                        str(uuid.uuid4()),
+                        "manual_import",
+                        int(plan["version"]),
+                        int(plan["target_version"]),
+                        json.dumps(
+                            {"actor": context.actor, "backup": backup.name},
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+                # 导入的库里残留的旧计划不能再提交。
+                db.execute("DELETE FROM plans")
+                context.finish(db, outcome)
+        return outcome
 
     def _inspect(self, path: Path) -> dict[str, Any]:
         # 备份由 WAL 库复制而来，文件头仍标记 WAL；静态副本没有 -shm，只读打开会失败。
@@ -217,26 +251,9 @@ class MigrationService:
             return {
                 "version": applied[-1]["version"],
                 "target_version": self.storage.schema_version,
-                "scopes": count("SELECT COUNT(*) FROM scopes"),
-                "active_relationships": count(
-                    "SELECT COUNT(*) FROM relationships WHERE state='active'"
-                ),
-                "characters": count(
-                    "SELECT COUNT(*) FROM characters WHERE deleted_at IS NULL"
-                ),
+                **{key: count(sql) for key, sql in _COUNT_QUERIES.items()},
             }
         except sqlite3.DatabaseError as exc:
             raise InvalidInputError(f"无法读取数据库文件：{exc}") from exc
         finally:
             connection.close()
-
-    def _expire(self, now: int) -> None:
-        with self._lock:
-            for plan_id, plan in list(self._plans.items()):
-                if now - plan["created_at"] > _PLAN_TTL_SECONDS:
-                    self._discard(plan_id)
-
-    def _discard(self, plan_id: str) -> None:
-        plan = self._plans.pop(plan_id, None)
-        if plan is not None:
-            Path(plan["path"]).unlink(missing_ok=True)

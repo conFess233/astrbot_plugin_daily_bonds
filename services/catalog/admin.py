@@ -5,13 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ...models.errors import StorageError
 from ..config_schema import shared_defaults
+from ..plans import (
+    AuditEntry,
+    PlanContext,
+    PlanDraft,
+    PlanKind,
+    PlanOutcome,
+    change,
+    rehearse,
+    summarize,
+)
 from ..storage import SQLiteStorage
 from .ingest import (
     CharacterEntry,
@@ -26,6 +35,14 @@ _ID = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,127}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _GENDERS = {"female", "male", "unspecified"}
 _MODES = {"wife", "husband"}
+_GENDER_LABELS = {"female": "女", "male": "男", "unspecified": "未指定"}
+_MODE_LABELS = {"wife": "老婆池", "husband": "老公池"}
+_BATCH_LABELS = {
+    "enable": "批量启用角色",
+    "disable": "批量停用角色",
+    "add_pool": "批量加入角色池",
+    "remove_pool": "批量移出角色池",
+}
 _MAX_NAME = 120
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
@@ -35,6 +52,27 @@ class CatalogAdminService:
     def __init__(self, storage: SQLiteStorage, media_root: Path) -> None:
         self.storage = storage
         self.media_root = media_root
+
+    def plan_kinds(self) -> list[PlanKind]:
+        return [
+            PlanKind(
+                "character.save",
+                self.prepare_character,
+                apply=lambda db, _context, data, _: self.save_character(db, data),
+            ),
+            PlanKind(
+                "character.batch",
+                self.prepare_batch,
+                apply=lambda db, _context, data, _: self._batch_characters(db, data),
+            ),
+            PlanKind("character.delete", self.prepare_delete, apply=self._delete),
+            PlanKind(
+                "pool.save",
+                self.prepare_pool,
+                apply=lambda db, _context, data, _: self._save_pool(db, data),
+            ),
+            PlanKind("pool.delete", self.prepare_delete, apply=self._delete),
+        ]
 
     def list_characters(
         self,
@@ -168,9 +206,9 @@ class CatalogAdminService:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def save_character(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
+    def prepare_character(
+        self, _context: PlanContext, payload: Mapping[str, Any]
+    ) -> PlanDraft:
         character_id = self._identifier(payload.get("id"), "角色 ID")
         name = self._text(payload.get("name"), "角色名称", _MAX_NAME)
         gender = payload.get("gender")
@@ -180,7 +218,6 @@ class CatalogAdminService:
         image_hashes = payload.get("image_hashes", [])
         provenance = payload.get("provenance", {})
         expected = payload.get("expected_revision")
-        request_id = self._request_id(payload.get("request_id"))
         if gender not in _GENDERS or not isinstance(enabled, bool):
             raise ValueError("角色性别或启用状态无效。")
         aliases = self._string_list(aliases, "别名", maximum=30, item_max=80)
@@ -210,18 +247,20 @@ class CatalogAdminService:
             "provenance": provenance,
             "expected_revision": expected,
         }
-        return self._mutate(
-            "character/save",
-            request_id,
-            actor,
-            normalized,
-            now,
-            lambda db: self._save_character(db, normalized, actor, request_id, now),
+        rehearse(self.storage, lambda db: self.save_character(db, normalized))
+        before = self.get_character(character_id)
+        return PlanDraft(
+            summary=summarize(
+                "保存角色" if before else "新建角色",
+                subjects=[{"role": "角色", "id": character_id, "name": name}],
+                changes=_character_changes(before, normalized),
+            ),
+            data=normalized,
         )
 
-    def _save_character(
-        self, db: Any, data: dict[str, Any], actor: str, request_id: str, now: int
-    ) -> dict[str, Any]:
+    def save_character(self, db: Any, data: dict[str, Any]) -> PlanOutcome:
+        """按修订号整体保存角色；角色编辑与批量传图共用。"""
+
         written = write_character(
             db,
             CharacterEntry(
@@ -237,23 +276,16 @@ class CatalogAdminService:
             expected_revision=data["expected_revision"],
         )
         revision = written.revision
-        response = {"id": data["id"], "revision": revision}
-        self._audit(
-            db,
-            actor,
-            "character.save",
-            "character",
-            data["id"],
-            request_id,
-            "",
-            {"revision": revision},
-            now,
+        return PlanOutcome(
+            {"id": data["id"], "revision": revision},
+            AuditEntry(
+                "character.save", "character", data["id"], {"revision": revision}
+            ),
         )
-        return response
 
-    def batch_characters(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
+    def prepare_batch(
+        self, _context: PlanContext, payload: Mapping[str, Any]
+    ) -> PlanDraft:
         """批量启用、停用角色，或把角色加入、移出一个角色池。"""
 
         ids = self._string_list(
@@ -267,19 +299,32 @@ class CatalogAdminService:
         data: dict[str, Any] = {"ids": ids, "action": action}
         if action in {"add_pool", "remove_pool"}:
             data["pool_id"] = self._identifier(payload.get("pool_id"), "角色池 ID")
-        request_id = self._request_id(payload.get("request_id"))
-        return self._mutate(
-            "character/batch",
-            request_id,
-            actor,
-            data,
-            now,
-            lambda db: self._batch_characters(db, data, actor, request_id, now),
+        result = rehearse(
+            self.storage, lambda db: self._batch_characters(db, data)
+        ).result
+        subjects = []
+        if "pool_id" in data:
+            pool = next(p for p in self.list_pools() if p["id"] == data["pool_id"])
+            subjects.append({"role": "角色池", "id": pool["id"], "name": pool["name"]})
+        notes = []
+        if result["unchanged"]:
+            notes.append(f"{result['unchanged']} 个角色无需改动。")
+        if result["mismatched"]:
+            notes.append(
+                f"{len(result['mismatched'])} 个角色性别与角色池不符，不加入。"
+            )
+        return PlanDraft(
+            summary=summarize(
+                _BATCH_LABELS[action],
+                subjects=subjects,
+                changes=[change("将改动的角色数", 0, result["updated"])],
+                notes=notes,
+            ),
+            data=data,
+            details=result,
         )
 
-    def _batch_characters(
-        self, db: Any, data: dict[str, Any], actor: str, request_id: str, now: int
-    ) -> dict[str, Any]:
+    def _batch_characters(self, db: Any, data: dict[str, Any]) -> PlanOutcome:
         marks = ",".join("?" for _ in data["ids"])
         rows = db.execute(
             f"SELECT id,gender,enabled FROM characters WHERE deleted_at IS NULL AND id IN ({marks})",
@@ -326,26 +371,23 @@ class CatalogAdminService:
                     "UPDATE pools SET revision=revision+1 WHERE id=?",
                     (data["pool_id"],),
                 )
-        self._audit(
-            db,
-            actor,
-            f"character.batch.{action}",
-            "character",
-            data.get("pool_id", "*"),
-            request_id,
-            "",
-            {"count": len(data["ids"]), "updated": updated},
-            now,
+        return PlanOutcome(
+            {
+                "updated": updated,
+                "unchanged": len(rows) - updated - len(mismatched),
+                "mismatched": mismatched,
+            },
+            AuditEntry(
+                f"character.batch.{action}",
+                "character",
+                data.get("pool_id", "*"),
+                {"count": len(data["ids"]), "updated": updated},
+            ),
         )
-        return {
-            "updated": updated,
-            "unchanged": len(rows) - updated - len(mismatched),
-            "mismatched": mismatched,
-        }
 
-    def save_pool(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
+    def prepare_pool(
+        self, _context: PlanContext, payload: Mapping[str, Any]
+    ) -> PlanDraft:
         data = {
             "id": self._identifier(payload.get("id"), "角色池 ID"),
             "name": self._text(payload.get("name"), "角色池名称", _MAX_NAME),
@@ -359,7 +401,6 @@ class CatalogAdminService:
             ),
             "expected_revision": payload.get("expected_revision"),
         }
-        data["request_id"] = self._request_id(payload.get("request_id"))
         if (
             data["mode"] not in _MODES
             or isinstance(data["expected_revision"], bool)
@@ -367,18 +408,38 @@ class CatalogAdminService:
             or data["expected_revision"] < 0
         ):
             raise ValueError("角色池类型或版本无效。")
-        return self._mutate(
-            "pool/save",
-            data["request_id"],
-            actor,
-            data,
-            now,
-            lambda db: self._save_pool(db, data, actor, now),
+        rehearse(self.storage, lambda db: self._save_pool(db, data))
+        before = next((p for p in self.list_pools() if p["id"] == data["id"]), None)
+        old = (
+            set(filter(None, before["character_ids"].split("\x1f")))
+            if before
+            else set()
+        )
+        new = set(data["character_ids"])
+        changes = [
+            change(label, previous, current)
+            for label, previous, current in (
+                ("名称", before["name"] if before else None, data["name"]),
+                (
+                    "类型",
+                    _MODE_LABELS[before["mode"]] if before else None,
+                    _MODE_LABELS[data["mode"]],
+                ),
+                ("角色数", len(old), len(new)),
+            )
+            if previous != current
+        ]
+        return PlanDraft(
+            summary=summarize(
+                "保存角色池" if before else "新建角色池",
+                subjects=[{"role": "角色池", "id": data["id"], "name": data["name"]}],
+                changes=changes,
+            ),
+            data=data,
+            details={"added": sorted(new - old), "removed": sorted(old - new)},
         )
 
-    def _save_pool(
-        self, db: Any, data: dict[str, Any], actor: str, now: int
-    ) -> dict[str, Any]:
+    def _save_pool(self, db: Any, data: dict[str, Any]) -> PlanOutcome:
         revision = write_pool(
             db,
             data["id"],
@@ -387,28 +448,22 @@ class CatalogAdminService:
             data["character_ids"],
             expected_revision=data["expected_revision"],
         )
-        self._audit(
-            db,
-            actor,
-            "pool.save",
-            "pool",
-            data["id"],
-            data["request_id"],
-            "",
-            {"revision": revision},
-            now,
+        return PlanOutcome(
+            {"id": data["id"], "revision": revision},
+            AuditEntry("pool.save", "pool", data["id"], {"revision": revision}),
         )
-        return {"id": data["id"], "revision": revision}
 
-    def delete_preview(
-        self, kind: str, entity_id: str, *, actor: str, now: int
-    ) -> dict[str, Any]:
-        if kind not in {"character", "pool"}:
-            raise ValueError("删除目标类型无效。")
+    def prepare_delete(
+        self, context: PlanContext, payload: Mapping[str, Any]
+    ) -> PlanDraft:
+        kind = context.kind.removesuffix(".delete")
+        entity_id = self._identifier(payload.get("id"), "目标 ID")
+        reason = self._text(payload.get("reason") or "管理页删除", "删除原因", 500)
         table = "characters" if kind == "character" else "pools"
-        with self.storage.transaction() as db:
+        with self.storage.read() as db:
             row = db.execute(
-                f"SELECT revision,deleted_at FROM {table} WHERE id=?", (entity_id,)
+                f"SELECT name,revision,deleted_at FROM {table} WHERE id=?",
+                (entity_id,),
             ).fetchone()
             if row is None or row["deleted_at"] is not None:
                 raise ValueError("目标不存在或已删除。")
@@ -465,71 +520,50 @@ class CatalogAdminService:
                     "settings_revision_snapshot": settings_revision_snapshot,
                     "active_relationships_unchanged": True,
                 }
-            preflight_id = str(uuid.uuid4())
-            db.execute(
-                "INSERT INTO web_admin_preflights(id,actor_username,entity_kind,entity_id,revision,impact_json,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+        if kind == "character":
+            counted = (
+                (impact["pool_memberships"], "从 {} 个角色池移除。"),
+                (impact["relationships"], "已有的 {} 段关系保留原有名称与图片。"),
+            )
+        else:
+            counted = (
+                (impact["pool_memberships"], "池内 {} 个角色保留，只解除归属。"),
                 (
-                    preflight_id,
-                    actor,
-                    kind,
-                    entity_id,
-                    int(row["revision"]),
-                    json.dumps(impact),
-                    now,
-                    now + 600,
+                    len(impact["settings_references"]),
+                    "{} 处配置正在使用此角色池，会一并移除。",
                 ),
             )
-        return {
-            "preflight_id": preflight_id,
-            "entity_kind": kind,
-            "entity_id": entity_id,
-            "revision": int(row["revision"]),
-            "impact": impact,
-            "expires_at": now + 600,
-        }
-
-    def delete(
-        self, payload: Mapping[str, Any], *, actor: str, now: int
-    ) -> dict[str, Any]:
-        kind, entity_id = (
-            payload.get("entity_kind"),
-            self._identifier(payload.get("entity_id"), "目標 ID"),
-        )
-        preflight_id = payload.get("preflight_id")
-        reason = self._text(payload.get("reason"), "删除原因", 500)
-        request_id = self._request_id(payload.get("request_id"))
-        if kind not in {"character", "pool"} or not isinstance(preflight_id, str):
-            raise ValueError("删除预检凭据无效。")
-        data = {
-            "entity_kind": kind,
-            "entity_id": entity_id,
-            "preflight_id": preflight_id,
-            "reason": reason,
-        }
-        return self._mutate(
-            "catalog/delete",
-            request_id,
-            actor,
-            data,
-            now,
-            lambda db: self._delete(db, data, actor, request_id, now),
+        notes = [template.format(count) for count, template in counted if count]
+        return PlanDraft(
+            summary=summarize(
+                "删除角色" if kind == "character" else "删除角色池",
+                subjects=[
+                    {
+                        "role": "角色" if kind == "character" else "角色池",
+                        "id": entity_id,
+                        "name": row["name"],
+                    }
+                ],
+                changes=[change("状态", "使用中", "已删除")],
+                notes=[*notes, "删除后编号不能再次使用。"],
+            ),
+            data={
+                "entity_kind": kind,
+                "entity_id": entity_id,
+                "revision": int(row["revision"]),
+                "impact": impact,
+                "reason": reason,
+            },
+            details={"impact": impact},
         )
 
     def _delete(
-        self, db: Any, data: dict[str, Any], actor: str, request_id: str, now: int
-    ) -> dict[str, Any]:
-        token = db.execute(
-            "SELECT * FROM web_admin_preflights WHERE id=? AND actor_username=?",
-            (data["preflight_id"], actor),
-        ).fetchone()
-        if (
-            token is None
-            or token["entity_kind"] != data["entity_kind"]
-            or token["entity_id"] != data["entity_id"]
-            or int(token["expires_at"]) < now
-            or token["consumed_at"] is not None
-        ):
-            raise StorageError("删除预检已过期、已使用或与目标不匹配，请重新预检。")
+        self,
+        db: Any,
+        context: PlanContext,
+        data: dict[str, Any],
+        _choices: Mapping[str, Any],
+    ) -> PlanOutcome:
         table = "characters" if data["entity_kind"] == "character" else "pools"
         row = db.execute(
             f"SELECT revision,deleted_at FROM {table} WHERE id=?", (data["entity_id"],)
@@ -537,16 +571,15 @@ class CatalogAdminService:
         if (
             row is None
             or row["deleted_at"] is not None
-            or int(row["revision"]) != int(token["revision"])
+            or int(row["revision"]) != data["revision"]
         ):
-            raise StorageError("删除目标已变化，请重新预检。")
+            raise StorageError("删除目标已变化，请重新生成计划。")
         if data["entity_kind"] == "pool":
-            impact = json.loads(token["impact_json"])
-            snapshot = impact.get("settings_revision_snapshot", [])
+            snapshot = data["impact"]["settings_revision_snapshot"]
             if len(snapshot) != int(
                 db.execute("SELECT COUNT(*) FROM settings").fetchone()[0]
             ):
-                raise StorageError("角色池配置作用域已变化，请重新预检。")
+                raise StorageError("角色池配置作用域已变化，请重新生成计划。")
             for reference in snapshot:
                 current = db.execute(
                     "SELECT revision FROM settings WHERE scope_key=?",
@@ -555,11 +588,11 @@ class CatalogAdminService:
                 if current is None or int(current["revision"]) != int(
                     reference["revision"]
                 ):
-                    raise StorageError("角色池配置引用已变化，请重新预检。")
+                    raise StorageError("角色池配置引用已变化，请重新生成计划。")
         if data["entity_kind"] == "character":
             db.execute(
                 "UPDATE characters SET enabled=0,deleted_at=?,revision=revision+1 WHERE id=?",
-                (now, data["entity_id"]),
+                (context.now, data["entity_id"]),
             )
             db.execute(
                 "DELETE FROM pool_members WHERE character_id=?", (data["entity_id"],)
@@ -567,26 +600,22 @@ class CatalogAdminService:
         else:
             db.execute(
                 "UPDATE pools SET deleted_at=?,revision=revision+1 WHERE id=?",
-                (now, data["entity_id"]),
+                (context.now, data["entity_id"]),
             )
             db.execute("DELETE FROM pool_members WHERE pool_id=?", (data["entity_id"],))
-            self._remove_pool_from_settings(db, data["entity_id"], now, actor)
-        db.execute(
-            "UPDATE web_admin_preflights SET consumed_at=? WHERE id=?",
-            (now, data["preflight_id"]),
+            self._remove_pool_from_settings(
+                db, data["entity_id"], context.now, context.actor
+            )
+        return PlanOutcome(
+            {"deleted": True, "entity_id": data["entity_id"]},
+            AuditEntry(
+                f"{data['entity_kind']}.delete",
+                data["entity_kind"],
+                data["entity_id"],
+                data["impact"],
+                data["reason"],
+            ),
         )
-        self._audit(
-            db,
-            actor,
-            f"{data['entity_kind']}.delete",
-            data["entity_kind"],
-            data["entity_id"],
-            request_id,
-            data["reason"],
-            json.loads(token["impact_json"]),
-            now,
-        )
-        return {"deleted": True, "entity_id": data["entity_id"]}
 
     @staticmethod
     def _remove_pool_from_settings(db: Any, pool_id: str, now: int, actor: str) -> None:
@@ -684,74 +713,6 @@ class CatalogAdminService:
             "enabled_with_images": complete,
         }
 
-    def _mutate(
-        self,
-        endpoint: str,
-        request_id: str,
-        actor: str,
-        data: dict[str, Any],
-        now: int,
-        operation: Any,
-    ) -> dict[str, Any]:
-        digest = hashlib.sha256(
-            json.dumps(
-                data,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode()
-        ).hexdigest()
-        with self.storage.transaction() as db:
-            prior = db.execute(
-                "SELECT request_hash,response_json FROM web_admin_dedup WHERE actor_username=? AND endpoint=? AND request_id=?",
-                (actor, endpoint, request_id),
-            ).fetchone()
-            if prior:
-                if prior["request_hash"] != digest:
-                    raise StorageError("request_id 已用于不同内容。")
-                return json.loads(prior["response_json"])
-            response = operation(db)
-            db.execute(
-                "INSERT INTO web_admin_dedup(actor_username,endpoint,request_id,request_hash,response_json,created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    actor,
-                    endpoint,
-                    request_id,
-                    digest,
-                    json.dumps(response, ensure_ascii=False),
-                    now,
-                ),
-            )
-            return response
-
-    @staticmethod
-    def _audit(
-        db: Any,
-        actor: str,
-        action: str,
-        kind: str,
-        entity_id: str,
-        request_id: str,
-        reason: str,
-        details: dict[str, Any],
-        now: int,
-    ) -> None:
-        db.execute(
-            "INSERT INTO web_admin_audit(id,actor_username,action,entity_kind,entity_id,request_id,reason,details_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (
-                str(uuid.uuid4()),
-                actor,
-                action,
-                kind,
-                entity_id,
-                request_id,
-                reason,
-                json.dumps(details, ensure_ascii=False),
-                now,
-            ),
-        )
-
     @staticmethod
     def _character_dict(row: Any) -> dict[str, Any]:
         return {
@@ -775,12 +736,6 @@ class CatalogAdminService:
                 f"{label} 格式无效，只能使用小写字母、数字、点、下划线和连字符。"
             )
         return value
-
-    @staticmethod
-    def _request_id(value: Any) -> str:
-        if not isinstance(value, str) or not value.strip() or len(value) > 128:
-            raise ValueError("request_id 必须是 1 到 128 个字符。")
-        return value.strip()
 
     @staticmethod
     def _text(value: Any, label: str, maximum: int) -> str:
@@ -810,6 +765,38 @@ class CatalogAdminService:
         if unique and len(result) != len(set(result)):
             raise ValueError(f"{label}不能重复。")
         return result
+
+
+def _character_changes(
+    before: Mapping[str, Any] | None, after: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    old = before or {}
+    old_images = [image["media_hash"] for image in old.get("images", [])]
+    pairs = (
+        ("名称", old.get("name"), after["name"]),
+        ("别名", old.get("aliases", []), after["aliases"]),
+        (
+            "性别",
+            _GENDER_LABELS.get(old.get("gender", "")),
+            _GENDER_LABELS[after["gender"]],
+        ),
+        ("启用", old.get("enabled"), after["enabled"]),
+        (
+            "角色池",
+            sorted(pool["id"] for pool in old.get("pools", [])),
+            sorted(after["pool_ids"]),
+        ),
+    )
+    changes = [change(*pair) for pair in pairs if pair[1] != pair[2]]
+    if old_images != after["image_hashes"]:
+        changes.append(
+            {
+                **change("图片", len(old_images), len(after["image_hashes"])),
+                "added": len(set(after["image_hashes"]) - set(old_images)),
+                "removed": len(set(old_images) - set(after["image_hashes"])),
+            }
+        )
+    return changes
 
 
 def _stored_pools(value: Mapping[str, Any], scope_key: str, mode: str) -> list[str]:

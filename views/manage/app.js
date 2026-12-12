@@ -94,10 +94,7 @@ function normalizeApiResponse(result) {
   if (result && typeof result === "object" && result.ok === true && Object.hasOwn(result, "data")) {
     return result;
   }
-  const normalized = { ok: true, data: result };
-  const revision = result?.revision ?? result?.data?.revision;
-  if (revision && typeof revision === "object") normalized.revision = revision;
-  return normalized;
+  return { ok: true, data: result };
 }
 
 export async function apiGet(endpoint, params) {
@@ -110,12 +107,56 @@ export async function apiPost(endpoint, body) {
 
 async function apiUpload(endpoint, file) {
   return withProgress(async () => {
-    if (endpoint === "media/upload" || /^batch-images\/[^/]+\/upload$/.test(endpoint)) {
+    if (endpoint === "catalog/media" || /^catalog\/batches\/[^/]+\/images$/.test(endpoint)) {
       file = await prepareUploadImage(file);
       if (file.size > 12 * 1024 * 1024) throw new Error("压缩后仍超过单张 12 MiB 限制。");
     }
     return normalizeApiResponse(await bridge.upload(endpoint, file));
   });
+}
+
+// 写操作都分两步：先生成计划（服务端校验并返回摘要），再按计划编号提交。
+// 计划编号就是幂等键：网络中断后重发同一编号只会返回第一次的结果。
+export async function preparePlan(kind, params = {}) {
+  return (await apiPost("plans", { kind, params })).data;
+}
+
+export async function prepareUploadPlan(kind, file) {
+  return (await apiUpload(`plans/upload/${kind}`, file)).data;
+}
+
+export async function commitPlan(plan, choices = {}) {
+  return (await apiPost(`plans/${plan.plan_id}/commit`, { choices })).data;
+}
+
+/** 不需要用户核对摘要的写操作：生成计划后直接提交。 */
+export async function runPlan(kind, params, choices) {
+  return commitPlan(await preparePlan(kind, params), choices);
+}
+
+/** 服务端明确拒绝（而不是网络中断、结果未知）：原计划不能再用，需要重新生成。 */
+export function planRejected(error) {
+  return /CONFLICT|INVALID|DENIED|FORBIDDEN|UNAUTH/.test(error.code || "") || Boolean(error.message?.includes("版本冲突"));
+}
+
+function planValue(value) {
+  if (value === null || value === undefined || value === "") return "无";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (Array.isArray(value)) return value.length ? value.join("、") : "无";
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+/** 把计划摘要写成确认框里的几行文字：群与机器人、对象、方向、改动前后、影响。 */
+export function describePlan({ summary }) {
+  const lines = [summary.title];
+  if (summary.scope) lines.push(`群 ${summary.scope.group_id} · 机器人 ${summary.scope.self_id}`);
+  if (summary.direction) lines.push(summary.direction);
+  else for (const { role, id, name } of summary.subjects) lines.push(`${role}：${name && name !== id ? `${name}（${id}）` : id}`);
+  for (const item of summary.changes) {
+    const detail = item.added || item.removed ? `（新增 ${item.added}，移除 ${item.removed}）` : "";
+    lines.push(`${item.field}：${planValue(item.before)} → ${planValue(item.after)}${detail}`);
+  }
+  return [...lines, ...summary.notes].join("\n");
 }
 
 export const configFields = $("#config-fields");
@@ -352,7 +393,7 @@ async function loadOverview() {
   $("#overview-updated").textContent = "正在读取统计…";
   loadDashboard(scopeId);
   try {
-    const result = await apiGet("overview", scopeId ? { scope_id: scopeId } : {});
+    const result = await apiGet("diagnostics/overview", scopeId ? { scope_id: scopeId } : {});
     if (sequence !== overviewLoadSequence) return;
     const data = result.data;
     const scope = state.scopes.find((item) => String(item.id) === scopeId);
@@ -414,8 +455,8 @@ export async function loadConfig(scopeId = state.scopeId) {
   const values = draftValues(shown);
   state.scopeId = scopeId;
   scopeSelect.value = scopeId;
-  state.globalRevision = result.revision.global;
-  state.revision = scopeId === "global" ? result.revision.global : result.revision.scope;
+  state.globalRevision = result.data.revision.global;
+  state.revision = scopeId === "global" ? result.data.revision.global : result.data.revision.scope;
   state.savedConfig = structuredClone(shown);
   state.globalConfig = toUiConfig(result.data.global);
   state.savedOverride = toUiConfig(result.data.override || {});
@@ -446,9 +487,9 @@ async function refreshAll() {
   try {
     try { await loadScopes(); setConnection(true); } catch (error) { setConnection(false); showNotice(error.message || "群列表读取失败。", "error"); }
     await loadOverview();
-    try { state.pools = (await apiGet("pools")).data; renderPools(); } catch (error) { showNotice(error.message || "角色池读取失败。", "error"); }
+    try { state.pools = (await apiGet("catalog/pools")).data; renderPools(); } catch (error) { showNotice(error.message || "角色池读取失败。", "error"); }
     try {
-      const options = (await apiGet("llm/options")).data;
+      const options = (await apiGet("config/llm-options")).data;
       state.llmProviders = options.providers || []; state.llmPersonas = options.personas || []; state.llmReplyPrompt = options.reply_system_prompt || "";
     } catch { state.llmProviders = []; state.llmPersonas = []; }
     await loadConfig();
@@ -468,15 +509,16 @@ export async function submitDraft() {
     if (state.saveNeedsReload) { await loadConfig(); return true; }
     if (!state.pendingSubmission) {
       const { draft, override } = validateDraft();
-      await apiPost("config/preview", apiConfigPayload({ scope_id: state.scopeId, draft, ...(state.scopeId === "global" ? {} : { override }) }));
-      state.pendingSubmission = { scope_id: state.scopeId, draft, ...(state.scopeId === "global" ? {} : { override }), expected_revision: state.revision, request_id: crypto.randomUUID() };
+      const submission = { scope_id: state.scopeId, draft, ...(state.scopeId === "global" ? {} : { override }) };
+      submission.plan = await preparePlan("config.save", { ...apiConfigPayload(submission), expected_revision: state.revision });
+      state.pendingSubmission = submission;
     }
     const payload = state.pendingSubmission;
     let result;
-    try { result = await apiPost("config/save", apiConfigPayload(payload)); }
+    try { result = await commitPlan(payload.plan); }
     catch (error) {
-      const code = error.code || error.error?.code || "";
-      if (/CONFLICT|INVALID|DENIED|FORBIDDEN|UNAUTHORIZED/.test(code) || error.message?.includes("版本冲突")) {
+      const code = error.code || "";
+      if (planRejected(error)) {
         state.pendingSubmission = null;
         if (/CONFLICT/.test(code) || error.message?.includes("版本冲突")) await describeConfigConflict();
         else { configFeedback(error.message); showConfigError(error.message); }
@@ -650,8 +692,8 @@ $("#catalog-sync-commit").addEventListener("click", async () => {
   state.catalogSyncBusy = true;
   $("#catalog-sync-commit").disabled = true;
   try {
-    const result = await apiPost("catalog-sync/commit", { preview_id: plan.preview_id, characters, pools });
-    showNotice(`已同步 ${result.data.characters} 个角色、${result.data.pools} 个角色池及 ${result.data.images_added} 张新图片。`, "success");
+    const result = await commitPlan(plan, { characters, pools });
+    showNotice(`已同步 ${result.characters} 个角色、${result.pools} 个角色池及 ${result.images_added} 张新图片。`, "success");
     await loadCatalog();
     await checkCatalogSync(true);
   } catch (error) {
@@ -668,8 +710,8 @@ export async function loadCatalog({ refreshPools = true } = {}) {
   const query = $("#character-search").value.trim();
   const offset = state.characterOffset;
   const [characters, pools] = await Promise.all([
-    apiGet("characters", { q: query, limit: 100, offset, ...state.characterFilter }),
-    refreshPools ? apiGet("pools") : Promise.resolve(null),
+    apiGet("catalog/characters", { q: query, limit: 100, offset, ...state.characterFilter }),
+    refreshPools ? apiGet("catalog/pools") : Promise.resolve(null),
   ]);
   if (sequence !== catalogLoadSequence) return;
   if (offset && !characters.data.items.length && characters.data.total <= offset) {
@@ -689,7 +731,7 @@ export async function loadCatalog({ refreshPools = true } = {}) {
 
 export async function loadCharacter(id, afterSave = false) {
   const sequence = ++characterLoadSequence;
-  const response = await apiGet("character", { id });
+  const response = await apiGet("catalog/character", { id });
   if (sequence !== characterLoadSequence || (state.catalogBusy && !afterSave)) return;
   const item = response.data;
   $("#character-form-title").textContent = `编辑角色 · ${item.name}`;
@@ -784,7 +826,7 @@ async function uploadCharacterImages(entries) {
     const host = $("#character-uploads");
     const tiles = entries.map(({ file }) => uploadTile(file));
     host.append(...tiles.map((item) => item.tile));
-    const results = await runLimited(entries, 3, async ({ file }) => (await apiUpload("media/upload", file)).data);
+    const results = await runLimited(entries, 3, async ({ file }) => (await apiUpload("catalog/media", file)).data);
     let added = 0;
     results.forEach((result, index) => {
       if (!result.ok) { tiles[index].fail(result.error?.message || "上传失败"); return; }
@@ -811,13 +853,12 @@ export async function persistCharacterImages(message) {
   const saved = state.characterSaved;
   if (!saved || saved.id !== $("#character-id").value.trim()) return false;
   try {
-    const result = await apiPost("characters/save", {
+    const result = await runPlan("character.save", {
       ...saved,
       image_hashes: state.characterImages,
       expected_revision: state.characterRevision,
-      request_id: crypto.randomUUID(),
     });
-    state.characterRevision = result.data.revision;
+    state.characterRevision = result.revision;
     renderCharacterImages();
     if (message) showNotice(message, "success");
     loadCatalog({ refreshPools: false }).catch(() => {});
@@ -851,22 +892,22 @@ async function withCatalogWrite(action) {
 $("#save-character").addEventListener("click", () => withCatalogWrite(async () => {
   const poolIds = [...$("#character-pools").querySelectorAll("input:checked")].map((item) => item.value);
   try {
-    const result = await apiPost("characters/save", {
+    const result = await runPlan("character.save", {
       id: $("#character-id").value.trim(), name: $("#character-name").value.trim(),
       gender: $("#character-gender").value, enabled: $("#character-enabled").checked,
       aliases: $("#character-aliases").value.split(",").map((value) => value.trim()).filter(Boolean),
       pool_ids: poolIds, image_hashes: state.characterImages, provenance: state.characterProvenance,
-      expected_revision: state.characterRevision, request_id: crypto.randomUUID(),
+      expected_revision: state.characterRevision,
     });
-    showNotice(`角色已保存，版本 ${result.data.revision}`, "success");
+    showNotice(`角色已保存，版本 ${result.revision}`, "success");
     await loadCatalog();
-    await loadCharacter(result.data.id, true);
+    await loadCharacter(result.id, true);
   } catch (error) { showNotice(error.message || "角色保存失败。", "error"); }
 }));
 
 
 $("#delete-character").addEventListener("click", () => withCatalogWrite(async () => {
-  try { await removeCatalogItem("character", $("#character-id").value, "characters"); }
+  try { await removeCatalogItem("character", $("#character-id").value); }
   catch (error) { showNotice(error.message || "删除失败。", "error"); }
 }));
 
@@ -876,19 +917,19 @@ $("#save-pool").addEventListener("click", () => withCatalogWrite(async () => {
     const mode = $("#pool-mode").value;
     const current = state.pools.find((item) => item.id === $("#pool-id").value);
     const existing = current?.character_ids ? current.character_ids.split(String.fromCharCode(31)) : [];
-    const result = await apiPost("pools/save", {
+    const result = await runPlan("pool.save", {
       id: $("#pool-id").value.trim(), name: $("#pool-name").value.trim(), mode,
       character_ids: existing,
-      expected_revision: state.poolRevision, request_id: crypto.randomUUID(),
+      expected_revision: state.poolRevision,
     });
-    showNotice(`角色池已保存，版本 ${result.data.revision}`, "success");
+    showNotice(`角色池已保存，版本 ${result.revision}`, "success");
     await loadCatalog();
-    editPool(state.pools.find((item) => item.id === result.data.id));
+    editPool(state.pools.find((item) => item.id === result.id));
   } catch (error) { showNotice(error.message || "角色池保存失败。", "error"); }
 }));
 
 $("#delete-pool").addEventListener("click", () => withCatalogWrite(async () => {
-  try { await removeCatalogItem("pool", $("#pool-id").value, "pools"); }
+  try { await removeCatalogItem("pool", $("#pool-id").value); }
   catch (error) { showNotice(error.message || "删除失败。", "error"); }
 }));
 $("#new-character").addEventListener("click", newCharacter);
@@ -970,17 +1011,18 @@ document.querySelectorAll("button[data-query]").forEach((button) => button.addEv
   const mode = $("#data-mode").value;
   const params = { scope_id: scopeId, limit: 50 };
   const kind = button.dataset.query;
-  let endpoint = kind;
+  let endpoint = `members/${kind}`;
   try {
     if (!scopeId) throw new Error("先选择一个已记录的群作用域。");
     if (kind === "relationships") { if (userId) params.q = userId; params.mode = mode; }
     else if (kind === "quota") {
       if (!userId) { nudge($("#data-user")); throw new Error("用户配额查询需要填写用户 ID。"); }
-      endpoint = `users/${encodeURIComponent(userId)}/quota`; params.mode = mode;
-    } else if (kind === "intimacy") { endpoint = "statistics/intimacy"; if (userId) params.source_id = userId; }
-    else if (kind === "activity") { endpoint = "statistics/activity"; params.window_days = $("#data-window").value; if (userId) params.user_id = userId; }
+      params.user_id = userId; params.mode = mode;
+    } else if (kind === "intimacy") { if (userId) params.source_id = userId; }
+    else if (kind === "activity") { params.window_days = $("#data-window").value; if (userId) params.user_id = userId; }
     else if (kind === "invites") params.state = "pending";
-    else if (kind === "sentiment") endpoint = "sentiment/batches";
+    else if (kind === "sentiment") endpoint = "history/sentiment";
+    else if (kind === "history") endpoint = "history";
     if (["invites", "history", "sentiment"].includes(kind) && userId) throw new Error("此查询接口不支持用户过滤，请清空用户 ID 后按群查询。");
     for (const other of document.querySelectorAll("button[data-query]")) other.setAttribute("aria-pressed", String(other === button));
     const name = button.textContent;
@@ -1014,12 +1056,10 @@ $("#correction-preview").addEventListener("click", async () => {
   try {
     const params = JSON.parse($("#correction-spec").value);
     if (!params || Array.isArray(params) || typeof params !== "object") throw new Error("目标参数必须是 JSON 对象。");
-    const result = await apiPost("admin/preview", {
-      ...params, action: $("#correction-action").value, scope_id: $("#data-scope").value,
-      reason: $("#correction-reason").value.trim(),
+    state.correctionPlan = await preparePlan(`members.${$("#correction-action").value}`, {
+      ...params, scope_id: $("#data-scope").value, reason: $("#correction-reason").value.trim(),
     });
-    state.correctionPlan = result.data;
-    $("#correction-result").textContent = JSON.stringify(result.data, null, 2);
+    $("#correction-result").textContent = describePlan(state.correctionPlan);
     $("#correction-commit").disabled = false;
     showNotice("纠错预览已生成。", "success");
   } catch (error) {
@@ -1031,13 +1071,11 @@ $("#correction-preview").addEventListener("click", async () => {
 $("#correction-commit").addEventListener("click", async () => {
   const plan = state.correctionPlan;
   if (!plan) return;
-  if (!await confirmAction(`将执行 ${plan.action}。\n修改前：${JSON.stringify(plan.before)}\n修改后：${JSON.stringify(plan.after)}\n继续吗？`)) return;
+  if (!await confirmAction(`${describePlan(plan)}\n继续吗？`)) return;
   $("#correction-commit").disabled = true;
   try {
-    const result = await apiPost("admin/commit", {
-      preflight_id: plan.preflight_id, expected_revision: plan.config_revision, request_id: crypto.randomUUID(),
-    });
-    $("#correction-result").textContent = JSON.stringify(result.data || result, null, 2);
+    await commitPlan(plan);
+    $("#correction-result").textContent = `已完成\n${describePlan(plan)}`;
     state.correctionPlan = null;
     showNotice("纠错已提交。", "success");
   } catch (error) {
@@ -1057,14 +1095,10 @@ $("#period-reset-dialog").addEventListener("close", clearPeriodResetPlan);
 $("#period-reset-confirm").addEventListener("click", async () => {
   const plan = state.periodResetPlan;
   if (!plan) return;
-  const operation = plan.action === "period_reset_relations" ? "重置关系" : "重置每日数据";
+  const operation = plan.kind === "members.period_reset_relations" ? "重置关系" : "重置每日数据";
   $("#period-reset-confirm").disabled = true;
   try {
-    await apiPost("admin/commit", {
-      preflight_id: plan.preflight_id,
-      expected_revision: plan.config_revision,
-      request_id: crypto.randomUUID(),
-    });
+    await commitPlan(plan);
     $("#period-reset-dialog").close();
     showNotice(`${operation}已完成。`);
   } catch (error) {
@@ -1085,9 +1119,9 @@ $("#import-preview").addEventListener("click", async () => {
   state.importPlan = null;
   $("#import-report").textContent = "正在校验清单并验证所有选定素材，请等待完成…";
   try {
-    const response = await apiUpload("imports/preview", file);
-    const data = response.data || response;
-    state.importPlan = data;
+    const plan = await prepareUploadPlan("catalog.import", file);
+    const data = plan.details;
+    state.importPlan = plan;
     renderImportPreview(data);
     $("#import-commit").disabled = data.characters_valid === 0 && data.pools_invalid === data.pools_total;
     showNotice("导入预检已完成。逐项选择冲突策略后可以提交。", "success");
@@ -1107,13 +1141,10 @@ $("#import-commit").addEventListener("click", async () => {
     conflicts[select.dataset.characterId] = select.value;
   }
   const strategy = $("#import-image-strategy").value;
-  if (!await confirmAction(`提交角色包 ${plan.pack_id} ${plan.pack_version}。同 ID 未选择的条目将跳过；图片策略：${strategy}。继续吗？`)) return;
+  if (!await confirmAction(`提交角色包 ${plan.details.pack_id} ${plan.details.pack_version}。同 ID 未选择的条目将跳过；图片策略：${strategy}。继续吗？`)) return;
   $("#import-commit").disabled = true;
   try {
-    const result = await apiPost("imports/commit", {
-      job_id: plan.job_id, conflicts, image_strategy: strategy, request_id: crypto.randomUUID(),
-    });
-    const data = result.data || result;
+    const data = await commitPlan(plan, { conflicts, image_strategy: strategy });
     $("#import-report").textContent = JSON.stringify(data, null, 2);
     state.importPlan = null;
     await loadCatalog();
@@ -1132,8 +1163,7 @@ $("#export-create").addEventListener("click", async () => {
   const button = $("#export-create");
   button.disabled = true;
   try {
-    const response = await apiPost("exports/create", { pool_ids: poolIds, format: "zip" });
-    renderMaintenanceJob(response.data || response, "角色包已生成");
+    renderMaintenanceJob(await runPlan("catalog.export", { pool_ids: poolIds }), "角色包已生成");
     showNotice("角色包已经过哈希校验并准备下载。", "success");
   } catch (error) {
     showNotice(error.message || "角色包导出失败。", "error");
@@ -1146,8 +1176,7 @@ $("#backup-create").addEventListener("click", async () => {
   const button = $("#backup-create");
   button.disabled = true;
   try {
-    const response = await apiPost("backups/create", { request_id: crypto.randomUUID() });
-    renderMaintenanceJob(response.data || response, "完整备份已生成");
+    renderMaintenanceJob(await runPlan("backup.create"), "完整备份已生成");
     showNotice("数据库快照和素材已打包，可下载保存。", "success");
   } catch (error) {
     showNotice(error.message || "完整备份失败。", "error");
@@ -1165,15 +1194,15 @@ $("#restore-preview").addEventListener("click", async () => {
   state.restorePlan = null;
   $("#maintenance-report").textContent = "正在验证备份清单、摘要、数据库完整性和外键…";
   try {
-    const response = await apiUpload("restore/preview", file);
-    state.restorePlan = response.data || response;
-    renderRestoreScopeMappings(state.restorePlan);
+    const plan = await prepareUploadPlan("backup.restore", file);
+    state.restorePlan = plan;
+    renderRestoreScopeMappings(plan.details);
     const host = $("#maintenance-report");
     host.replaceChildren();
     const title = document.createElement("p");
-    title.textContent = `恢复预检完成 · revision ${state.restorePlan.expected_revision} · 创建时间 ${state.restorePlan.backup_created_at}`;
+    title.textContent = `备份检查完成 · 创建于 ${new Date(plan.details.backup_created_at * 1000).toLocaleString()}`;
     const details = document.createElement("pre");
-    details.textContent = JSON.stringify(state.restorePlan, null, 2);
+    details.textContent = describePlan(plan);
     host.append(title, details);
     $("#restore-commit").disabled = false;
   } catch (error) {
@@ -1188,9 +1217,9 @@ $("#restore-commit").addEventListener("click", async () => {
   const plan = state.restorePlan;
   if (!plan || state.busy || !await resolveDraft()) return;
   const scope_mapping = {};
-  for (const item of (plan.scope_mappings || []).filter((entry) => entry.requires_mapping)) {
+  for (const item of plan.details.scope_mappings.filter((entry) => entry.requires_mapping)) {
     const select = $(`#restore-scope-mappings select[data-source-scope-id="${item.source.id}"]`);
-    const target = (plan.current_scopes || []).find((scope) => String(scope.id) === select?.value);
+    const target = plan.details.current_scopes.find((scope) => String(scope.id) === select?.value);
     if (!target) {
       showNotice("请先为所有来源作用域选择当前目标作用域。", "error");
       return;
@@ -1199,17 +1228,12 @@ $("#restore-commit").addEventListener("click", async () => {
       ["platform_id", "self_id", "group_id", "umo"].map((key) => [key, target[key]]),
     );
   }
-  const counts = JSON.stringify(plan.database.tables, null, 2);
-  if (!await confirmAction(`将用 ${plan.backup_created_at} 的备份覆盖插件数据库和素材。恢复前会自动备份当前数据。备份表数据量：\n${counts}\n确定继续？`)) return;
+  if (!await confirmAction(`${describePlan(plan)}\n继续吗？`)) return;
   const button = $("#restore-commit");
   button.disabled = true;
   setBusy(true);
   try {
-    const response = await apiPost("restore/commit", {
-      job_id: plan.job_id, expected_revision: plan.expected_revision, confirm: true,
-      scope_mapping, request_id: plan.request_id ??= crypto.randomUUID(),
-    });
-    const data = response.data || response;
+    const data = await commitPlan(plan, { scope_mapping });
     state.restorePlan = null;
     renderMaintenanceJob(data, "恢复已完成，旧数据自动备份已保留");
     setBusy(false);
@@ -1224,7 +1248,7 @@ $("#restore-commit").addEventListener("click", async () => {
   }
 });
 
-initBatchImages({ apiGet, apiPost, apiUpload, showNotice,
+initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commitPlan, planRejected, showNotice,
   onImported: () => loadCatalog(),
   onDefaultsSaved: async () => {
     if (!state.busy && !state.pendingSubmission && !state.saveNeedsReload && !isConfigDirty()) await loadConfig();
@@ -1234,7 +1258,7 @@ initBatchImages({ apiGet, apiPost, apiUpload, showNotice,
 
 initDashboard();
 initCharacterBatch();
-initStatusAndMigration({ apiGet, apiPost, apiUpload, confirmAction, showNotice });
+initStatusAndMigration({ apiGet, preparePlan, prepareUploadPlan, commitPlan, describePlan, confirmAction, showNotice });
 
 await bridge.ready();
 await refreshAll();

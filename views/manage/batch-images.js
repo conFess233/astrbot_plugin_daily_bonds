@@ -6,7 +6,7 @@ import { bindDropZone, runLimited } from "./upload-images.js";
 
 const THUMBS_PER_GROUP = 18;
 
-export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImported, onDefaultsSaved }) {
+export function initBatchImages({ apiGet, apiPost, apiUpload, preparePlan, commitPlan, planRejected, showNotice, onImported, onDefaultsSaved }) {
   const $ = (id) => document.getElementById(id);
   const dialog = $("batch-images-dialog");
   let options = null;
@@ -79,7 +79,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
   async function patch(rows, fields) {
     if (!rows.length) return;
     const items = rows.map((row) => ({ row_id: row.row_id, ...(typeof fields === "function" ? fields(row) : fields) }));
-    job = (await apiPost("batch-images/update", { job_id: job.job_id, items })).data;
+    job = (await apiPost(`catalog/batches/${job.job_id}`, { items })).data;
     for (const row of rows) selected.delete(row.row_id);
   }
 
@@ -254,7 +254,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
         previewQueue = previewQueue.then(async () => {
           if (!face.isConnected) return;
           try {
-            if (!thumbnails.has(key)) thumbnails.set(key, (await apiGet(`batch-images/${job.job_id}/preview/${row.row_id}`)).data.src);
+            if (!thumbnails.has(key)) thumbnails.set(key, (await apiGet(`catalog/batches/${job.job_id}/images/${row.row_id}`)).data.src);
             image.src = thumbnails.get(key);
           } catch { face.append(node("span", "无法预览", "thumb-fallback")); }
           finally { face.classList.remove("loading"); }
@@ -284,7 +284,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
       const current = ++sequence;
       results.replaceChildren(node("span", "正在搜索…", "muted"));
       try {
-        const value = (await apiGet("characters", { q: search.value.trim(), limit: 24 })).data;
+        const value = (await apiGet("catalog/characters", { q: search.value.trim(), limit: 24 })).data;
         if (current !== sequence) return;
         results.replaceChildren();
         if (!value.items.length) results.append(node("span", "没有找到，可在下方新建。", "muted"));
@@ -351,7 +351,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
       if (!options) await loadOptions();
       const limit = options.limits.import_max_entries;
       if (entries.length + (job?.items.length || 0) > limit) throw new Error(`一批最多 ${limit} 张图片，请分批选择。`);
-      if (!job) job = (await apiPost("batch-images/create", { settings: settings() })).data;
+      if (!job) job = (await apiPost("catalog/batches", { settings: settings() })).data;
       const progress = $("batch-upload-progress");
       progress.hidden = false;
       progress.max = entries.length;
@@ -360,9 +360,9 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
       try {
         const results = await runLimited(entries, 3, async ({ file, path }) => {
           let value;
-          try { value = await apiUpload(`batch-images/${job.job_id}/upload`, file); }
+          try { value = await apiUpload(`catalog/batches/${job.job_id}/images`, file); }
           catch (failure) {
-            value = await apiPost("batch-images/failure", { job_id: job.job_id, filename: file.name, relative_path: path, error: failure.message || "上传失败" });
+            value = await apiPost(`catalog/batches/${job.job_id}/failures`, { filename: file.name, relative_path: path, error: failure.message || "上传失败" });
           }
           done += 1;
           progress.value = done;
@@ -372,8 +372,8 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
         // 文件夹路径在上传后补交，后端据此按文件夹名重新匹配。
         const paths = results.filter((result) => result.ok && result.value.item && result.value.path && !result.value.item.upload_error)
           .map((result) => ({ row_id: result.value.item.row_id, relative_path: result.value.path }));
-        if (paths.length) await apiPost("batch-images/update", { job_id: job.job_id, items: paths });
-        job = (await apiGet("batch-images", { job_id: job.job_id })).data;
+        if (paths.length) await apiPost(`catalog/batches/${job.job_id}`, { items: paths });
+        job = (await apiGet(`catalog/batches/${job.job_id}`)).data;
         filter = "todo";
         const failed = results.filter((result) => !result.ok || result.value.item?.upload_error).length;
         showNotice(`已上传 ${entries.length - failed} 张${failed ? `，${failed} 张失败` : ""}，请核对匹配结果。`, failed ? "error" : "success");
@@ -383,19 +383,24 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
 
   async function commit() {
     await task(async () => {
-      job = (await apiGet("batch-images", { job_id: job.job_id })).data;
+      job = (await apiGet(`catalog/batches/${job.job_id}`)).data;
       const { readyRows, targets, created } = summary();
       if (!readyRows.length) throw new Error("没有可导入的图片。");
       const existing = targets.size - created.size;
       const message = `导入 ${readyRows.length} 张图片：${existing ? `追加到 ${existing} 个已有角色` : ""}${existing && created.size ? "，" : ""}${created.size ? `新建 ${created.size} 个角色` : ""}。`;
       if (!await confirmAction(`${message}\n需要处理的图片不会导入，可以稍后继续。`)) return;
       const signature = JSON.stringify([job.job_id, readyRows.map((row) => row.row_id)]);
-      if (commitRequest?.signature !== signature) commitRequest = { signature, id: crypto.randomUUID() };
       let result;
       try {
-        result = (await apiPost("batch-images/commit", { job_id: job.job_id, row_ids: readyRows.map((row) => row.row_id), request_id: commitRequest.id, confirm: true })).data;
+        // 结果未知时保留计划，重试只会得到第一次的结果。
+        if (commitRequest?.signature !== signature) {
+          const plan = await preparePlan("catalog.batch_images", { job_id: job.job_id, row_ids: readyRows.map((row) => row.row_id) });
+          commitRequest = { signature, plan };
+        }
+        result = await commitPlan(commitRequest.plan);
       } catch (failure) {
-        try { job = (await apiGet("batch-images", { job_id: job.job_id })).data; } catch { /* 保留当前视图，等待重试 */ }
+        if (planRejected(failure)) commitRequest = null;
+        try { job = (await apiGet(`catalog/batches/${job.job_id}`)).data; } catch { /* 保留当前视图，等待重试 */ }
         throw failure;
       }
       job = result.job;
@@ -412,7 +417,7 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
   }
 
   async function loadOptions() {
-    options = (await apiGet("batch-images")).data;
+    options = (await apiGet("catalog/batches")).data;
     setSettings(job?.settings || options.settings);
     const jobs = $("batch-resume-job");
     jobs.replaceChildren(...options.jobs.map((item) => new Option(`${new Date(item.created_at * 1000).toLocaleString()} · ${item.items?.length ?? item.count ?? 0} 张`, item.job_id)));
@@ -447,22 +452,26 @@ export function initBatchImages({ apiGet, apiPost, apiUpload, showNotice, onImpo
   $("batch-resume").addEventListener("click", () => task(async () => {
     const id = $("batch-resume-job").value;
     if (!id) throw new Error("请先选择批次。");
-    job = (await apiGet("batch-images", { job_id: id })).data;
+    job = (await apiGet(`catalog/batches/${id}`)).data;
     setSettings(job.settings);
     filter = "todo";
   }));
   for (const id of ["batch-male-keywords", "batch-female-keywords", "batch-male-pool", "batch-female-pool"]) $(id).addEventListener("input", () => { defaultsRequest = null; });
   $("batch-settings-apply").addEventListener("click", () => task(async () => {
     if (!job) { $("batch-status").textContent = "设置会用于下一批上传。"; return; }
-    job = (await apiPost("batch-images/update", { job_id: job.job_id, settings: settings() })).data;
+    job = (await apiPost(`catalog/batches/${job.job_id}`, { settings: settings() })).data;
     showNotice("已按新设置重新匹配；手动改过的图片保持不变。", "success");
   }));
   $("batch-defaults-save").addEventListener("click", () => task(async () => {
-    defaultsRequest ??= crypto.randomUUID();
-    const value = (await apiPost("batch-images/defaults", { settings: settings(), expected_revision: options.revision, request_id: defaultsRequest })).data;
-    options.settings = value.settings;
-    options.revision = value.revision;
+    try {
+      defaultsRequest ??= await preparePlan("config.batch_defaults", { settings: settings(), expected_revision: options.revision });
+      await commitPlan(defaultsRequest);
+    } catch (failure) {
+      if (planRejected(failure)) { defaultsRequest = null; options = (await apiGet("catalog/batches")).data; }
+      throw failure;
+    }
     defaultsRequest = null;
+    options = (await apiGet("catalog/batches")).data;
     await onDefaultsSaved();
     showNotice("已保存为默认匹配设置。", "success");
   }));
