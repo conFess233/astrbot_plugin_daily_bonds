@@ -87,7 +87,7 @@ class CatalogAdminService:
         """分页列出角色，附封面图与所属角色池。
 
         `pool_id` 为空表示全部，`-` 表示未加入任何角色池；`status` 可为
-        `missing_images`（没有图片）或 `disabled`（停用）。`stats` 统计的是
+        `missing_images`（没有图片）、`disabled`（停用）或 `enabled`（启用）。`stats` 统计的是
         去掉 `status` 条件后的结果，供筛选栏显示数量。
         """
 
@@ -96,7 +96,7 @@ class CatalogAdminService:
         term = query.strip()[:100]
         if gender not in {"", "female", "male", "unspecified"}:
             raise ValueError("性别筛选无效。")
-        if status not in {"", "missing_images", "disabled"}:
+        if status not in {"", "missing_images", "disabled", "enabled"}:
             raise ValueError("状态筛选无效。")
         where = "c.deleted_at IS NULL"
         args: list[Any] = []
@@ -121,6 +121,7 @@ class CatalogAdminService:
                 "": "",
                 "missing_images": f" AND {no_images}",
                 "disabled": " AND c.enabled=0",
+                "enabled": " AND c.enabled=1",
             }[status]
         )
         with self.storage.read() as db:

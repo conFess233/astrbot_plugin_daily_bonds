@@ -29,6 +29,7 @@ from .services.message_templates import IMAGE_TOKEN
 from .services.notifications import NotificationService
 from .services.onebot import OneBotAdapter
 from .services.outgoing_images import prepare_outgoing_image
+from .services.plugin_services import BondsQueryProvider, CharacterCatalogProvider
 from .services.retention import RetentionService
 from .services.sentiment import SentimentService
 from .services.statistics import StatisticsService
@@ -126,11 +127,27 @@ class DailyBondsPlugin(Star):
             )
             self._query = BondsQuery(storage)
             self._apply_tool_switch(settings)
+            self._provide_services(storage, web_manager)
             logger.info("今日姻缘：数据存储和内置角色目录已就绪。")
         except Exception:
             await asyncio.to_thread(storage.close)
             logger.exception("今日姻缘：插件数据初始化失败。")
             raise
+
+    def _provide_services(
+        self, storage: SQLiteStorage, web_manager: WebManager
+    ) -> None:
+        """向其他插件提供只读查询；AstrBot 4.30.4 之前没有插件服务，跳过。"""
+
+        registry = getattr(self.context, "service", None)
+        if registry is None:
+            return
+        from .service_protocol import BondsQueryService, CharacterCatalogService
+
+        registry.provide(
+            (BondsQueryService, BondsQueryProvider(storage)),
+            (CharacterCatalogService, CharacterCatalogProvider(web_manager.catalog)),
+        )
 
     def _apply_tool_switch(self, settings: Mapping[str, Any]) -> None:
         """按全局配置启停查询工具；管理员在宿主里手动停用的工具不会被重新启用。"""
