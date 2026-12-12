@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from ..models.gameplay import Candidate
 from . import game_rules as rules
+from .access import AccessService
 from .storage import SQLiteStorage
 
 MODES = ("wife", "husband", "member")
@@ -125,6 +127,20 @@ class StatusService:
                         ),
                     }
                 )
+            reset_at = rules.format_reset(
+                int(period["ends_at"]), config["reset"]["timezone"], now
+            )
+            opted_out = {
+                str(row[0])
+                for row in db.execute(
+                    "SELECT user_id FROM member_preferences WHERE scope_id=? AND join_member=0",
+                    (scope_id,),
+                )
+            }
+            for item in modes:
+                item["draw_block"] = self._draw_block(
+                    db, scope_id, period_id, user_id, item, config, opted_out, reset_at
+                )
             sent = int(
                 db.execute(
                     "SELECT COUNT(*) FROM gift_invites WHERE scope_id=? AND period_id=? AND sender_id=? AND state='pending'",
@@ -141,10 +157,113 @@ class StatusService:
             "modes": modes,
             "invites_sent": sent,
             "invites_received": received,
-            "reset_at": rules.format_reset(
-                int(period["ends_at"]), config["reset"]["timezone"], now
-            ),
+            "reset_at": reset_at,
         }
+
+    @staticmethod
+    def _draw_block(
+        db: Any,
+        scope_id: int,
+        period_id: str,
+        user_id: str,
+        item: Mapping[str, Any],
+        config: Mapping[str, Any],
+        opted_out: AbstractSet[str],
+        reset_at: str,
+    ) -> str | None:
+        """现在不能普通抽取的原因；可以抽时返回 None。顺序与抽取时的检查一致。"""
+
+        mode = item["mode"]
+        if not item["enabled"]:
+            return "玩法已关闭"
+        if mode == "member" and user_id in opted_out:
+            return "你关闭了“娶群友”"
+        if item["held"] >= item["capacity"]:
+            return f"名额已满（{item['held']}/{item['capacity']}）"
+        if not item["normal_remaining"]:
+            return f"抽取次数已用完，{reset_at} 重置"
+        if mode == "member":
+            rows = db.execute(
+                """SELECT user_id FROM members WHERE scope_id=? AND is_present=1 AND is_known_bot=0
+                   AND user_id<>? AND user_id NOT IN (
+                     SELECT subject_id FROM relationships
+                     WHERE scope_id=? AND period_id=? AND mode='member' AND state='active')""",
+                (scope_id, user_id, scope_id, period_id),
+            )
+            found = any(
+                str(row[0]) not in opted_out
+                and AccessService.user_allowed(config, str(row[0]))
+                for row in rows
+            )
+            return None if found else "没有可娶的群友"
+        pool_ids = config["modes"][mode]["pool_ids"]
+        if not pool_ids:
+            return "本群还没有启用角色池"
+        marks = ",".join("?" for _ in pool_ids)
+        found = db.execute(
+            f"""SELECT 1 FROM characters c
+                JOIN pool_members pm ON pm.character_id=c.id
+                JOIN pools p ON p.id=pm.pool_id AND p.deleted_at IS NULL
+                WHERE c.enabled=1 AND c.deleted_at IS NULL AND p.mode=? AND p.id IN ({marks})
+                  AND EXISTS(SELECT 1 FROM character_images ci WHERE ci.character_id=c.id)
+                  AND NOT EXISTS(SELECT 1 FROM relationships r WHERE r.scope_id=? AND r.period_id=?
+                                 AND r.mode=? AND r.subject_id=c.id AND r.state='active') LIMIT 1""",
+            (mode, *pool_ids, scope_id, period_id, mode),
+        ).fetchone()
+        return None if found else "没有可抽的角色（都被抽走、已停用或缺图片）"
+
+    def drawable_characters(
+        self, *, scope_id: int, period_id: str, config: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """本群开启的玩法里每个角色池的角色，附当前持有者与不能抽取的原因。"""
+
+        pools = []
+        with self.storage.read() as db:
+            for mode in ("wife", "husband"):
+                if not config["modes"][mode]["enabled"]:
+                    continue
+                holders = {
+                    str(row["subject_id"]): str(row["owner_id"])
+                    for row in db.execute(
+                        "SELECT subject_id,owner_id FROM relationships WHERE scope_id=? AND period_id=? AND mode=? AND state='active'",
+                        (scope_id, period_id, mode),
+                    )
+                }
+                for pool_id in config["modes"][mode]["pool_ids"]:
+                    pool = db.execute(
+                        "SELECT id,name FROM pools WHERE id=? AND mode=? AND deleted_at IS NULL",
+                        (pool_id, mode),
+                    ).fetchone()
+                    if pool is None:
+                        continue
+                    rows = db.execute(
+                        """SELECT c.id,c.name,c.enabled,
+                                  EXISTS(SELECT 1 FROM character_images ci WHERE ci.character_id=c.id) AS pictured
+                           FROM characters c JOIN pool_members pm ON pm.character_id=c.id
+                           WHERE pm.pool_id=? AND c.deleted_at IS NULL ORDER BY c.name,c.id""",
+                        (pool_id,),
+                    ).fetchall()
+                    pools.append(
+                        {
+                            "id": str(pool["id"]),
+                            "name": str(pool["name"]),
+                            "mode": mode,
+                            "characters": [
+                                {
+                                    "id": str(row["id"]),
+                                    "name": str(row["name"]),
+                                    "owner_id": holders.get(str(row["id"]), ""),
+                                    "problem": "已停用"
+                                    if not row["enabled"]
+                                    else ""
+                                    if row["pictured"]
+                                    else "缺图片",
+                                }
+                                for row in rows
+                            ],
+                        }
+                    )
+        return pools
 
     def streak(
         self, *, scope_id: int, mode: str, owner_id: str, subject_id: str, sequence: int
@@ -291,9 +410,15 @@ class StatusService:
         }
 
     def group_stats(
-        self, *, scope_id: int, period_id: str, since: int, limit: int = 5
+        self,
+        *,
+        scope_id: int,
+        period_id: str,
+        since: int,
+        limit: int = 5,
+        hidden: AbstractSet[str] = frozenset(),
     ) -> dict[str, Any]:
-        """本群统计；操作次数来自操作记录，受历史保留天数限制。"""
+        """本群统计；操作次数来自操作记录，受历史保留天数限制。不列出 ``hidden`` 里的人。"""
 
         with self.storage.read() as db:
             results = db.execute(
@@ -306,7 +431,7 @@ class StatusService:
                 """SELECT actor_id,COUNT(*) AS times FROM operation_log
                    WHERE scope_id=? AND created_at>? AND result_code IN ('DRAWN','DESIGNATED_DRAWN')
                    GROUP BY actor_id ORDER BY times DESC,actor_id LIMIT ?""",
-                (scope_id, since, limit),
+                (scope_id, since, limit + len(hidden)),
             ).fetchall()
             characters = db.execute(
                 """SELECT COALESCE(c.name,e.character_id) AS name,SUM(e.times) AS times
@@ -318,7 +443,7 @@ class StatusService:
                 """SELECT MIN(source_id,target_id) AS first,MAX(source_id,target_id) AS second,
                           SUM(score) AS score FROM intimacy_edges WHERE scope_id=?
                    GROUP BY first,second ORDER BY score DESC,first,second LIMIT ?""",
-                (scope_id, limit * 4),
+                (scope_id, -1 if hidden else limit * 4),
             ).fetchall()
             active = int(
                 db.execute(
@@ -341,7 +466,8 @@ class StatusService:
             "drawers": [
                 {"user_id": str(row["actor_id"]), "times": int(row["times"])}
                 for row in drawers
-            ],
+                if str(row["actor_id"]) not in hidden
+            ][:limit],
             "characters": [
                 {"name": str(row["name"]), "times": int(row["times"])}
                 for row in characters
@@ -353,7 +479,8 @@ class StatusService:
                     "score": int(row["score"]),
                 }
                 for row in pairs
-            ],
+                if not {str(row["first"]), str(row["second"])} & hidden
+            ][: limit * 4],
         }
 
     def collection(

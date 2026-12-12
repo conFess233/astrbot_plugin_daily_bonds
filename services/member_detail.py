@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .game_status import StatusService
 from .operation_text import describe_operations, member_names
+from .preferences import OPTIONS, PreferenceService
 from .storage import SQLiteStorage
 
 _COUNTERS = (
@@ -28,9 +29,11 @@ class MemberDetailService:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
         self.status = StatusService(storage)
+        self.preferences = PreferenceService(storage)
 
     def detail(self, scope_id: int, user_id: str, now: int) -> dict[str, Any]:
         config, _revision = self.storage.get_settings(scope_id)
+        chosen = self.preferences.load(scope_id).get(user_id)
         zone = ZoneInfo(config["reset"]["timezone"])
         with self.storage.read() as db:
             member = db.execute(
@@ -111,6 +114,12 @@ class MemberDetailService:
             else "present"
             if member["is_present"]
             else "left",
+            # 本人用“姻缘设置”关闭的项目。
+            "closed_options": [
+                label
+                for key, (label, _on, _off) in OPTIONS.items()
+                if chosen is not None and not getattr(chosen, key)
+            ],
             "bot": bool(member and member["is_known_bot"]),
             "period": {key: period[key] for key in ("starts_at", "ends_at", "timezone")}
             if period

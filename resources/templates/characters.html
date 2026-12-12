@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+/*THEME*/
+.card { max-width: 760px; }
+h2 {
+  margin: 18px 0 4px;
+  font-size: 17px;
+  color: var(--primary);
+}
+h2:first-child { margin-top: 0; }
+.count { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+.names { display: flex; flex-wrap: wrap; gap: 8px; }
+.name {
+  padding: 5px 12px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  font-size: 15px;
+}
+.name.off { color: var(--muted); }
+.name small { margin-left: 6px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="card-header"><div><h1>{{ title | e }}</h1><div class="sub">{{ subtitle | e }}</div></div></div>
+  <div class="card-body">
+    {% for group in groups %}
+    <h2>{{ group.label | e }}</h2>
+    <p class="count">{{ group.count | e }}</p>
+    <div class="names">
+      {% for item in group.entries %}<span class="name{% if item.note %} off{% endif %}">{{ item.name | e }}{% if item.note %}<small>{{ item.note | e }}</small>{% endif %}</span>{% endfor %}
+    </div>
+    {% endfor %}
+  </div>
+  <div class="footer">今日姻缘</div>
+</div>
+</body>
+</html>

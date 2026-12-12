@@ -9,6 +9,7 @@ from typing import Any
 
 from ..models.command import ParsedCommand
 from ..models.errors import CommandSyntaxError
+from .preferences import OPTIONS
 
 _AT_TOKEN = re.compile(r"<@([0-9]+)>")
 _INVITE_ID = re.compile(r"[0-9]{1,20}")
@@ -46,8 +47,12 @@ def parse_command(
     allow_bare: bool = True,
     allow_leading_bot_mention: bool = True,
     allow_prefix: bool = True,
+    replied_id: str | None = None,
 ) -> ParsedCommand | None:
-    """解析一条消息。普通聊天返回 None，命中关键词但格式错误则报错。"""
+    """解析一条消息。普通聊天返回 None，命中关键词但格式错误则报错。
+
+    需要 @ 一个人的指令没有 @ 任何人时，把 ``replied_id``（被回复者）当作目标。
+    """
 
     parts = _parts(segments)
     while parts and parts[0].kind == "reply":
@@ -135,9 +140,19 @@ def parse_command(
             # 其余指令前面 @ 了别人按聊天处理（也可能是在叫别的机器人）。
             return None
         suffix = f"<@{leading_target}>" + (f" {suffix}" if suffix else "")
-    if action == "query_affection" and (
-        sum(part.kind == "at" for part in parts) + int(leading_target is not None) != 1
+    mentions = sum(part.kind == "at" for part in parts) + int(
+        leading_target is not None
+    )
+    if (
+        replied_id
+        and replied_id not in bot_ids
+        and action in _TARGET_ACTIONS
+        and not mentions
+        and not any(mark in suffix for mark in "@＠")
     ):
+        suffix = f"<@{replied_id}>" + (f" {suffix}" if suffix else "")
+        mentions = 1
+    if action == "query_affection" and mentions != 1:
         raise CommandSyntaxError(
             f"请在“{alias}”后面 @ 一个人（输入 @ 后从列表里点选），例如：{alias} @某人"
         )
@@ -246,7 +261,14 @@ def _parse_action(action: str, suffix: str, alias: str = "") -> ParsedCommand:
         if not suffix or len(suffix) > 80:
             raise CommandSyntaxError("请填写 1～80 字符的角色名、别名或 #ID。")
         return ParsedCommand(action, argument=suffix)
-    if action in {"draw_member", "my_status", "help", "group_stats"}:
+    if action == "character_list":
+        # “角色列表 [老婆|老公|角色池名] [页码]”。
+        words = suffix.split()
+        page = int(words.pop()) if words and _PAGE.fullmatch(words[-1]) else None
+        return ParsedCommand(action, argument=" ".join(words) or None, page=page)
+    if action == "my_settings":
+        return ParsedCommand(action, argument=_preference(suffix, alias))
+    if action in {"draw_member", "my_status", "help", "group_stats", "group_rules"}:
         _no_suffix(action, suffix)
         return ParsedCommand(action)
     if action == "my_collection":
@@ -310,6 +332,20 @@ def _parse_action(action: str, suffix: str, alias: str = "") -> ParsedCommand:
             raise CommandSyntaxError("@ 要紧跟在关键词后面，例如：离婚 @某人")
         return ParsedCommand(action, argument=suffix)
     raise CommandSyntaxError("该命令尚未配置语法。")
+
+
+def _preference(suffix: str, alias: str) -> str | None:
+    """“姻缘设置 上榜 关”解析为 ``show_rank:off``；不带参数时只查看。"""
+
+    if not suffix:
+        return None
+    labels = {label: key for key, (label, _on, _off) in OPTIONS.items()}
+    match = re.fullmatch(r"(.+?)\s*(开启?|关闭?)", suffix)
+    if match is None or match.group(1) not in labels:
+        raise CommandSyntaxError(
+            f"写法：{alias} <{'|'.join(labels)}> <开|关>，例如：{alias} 上榜 关"
+        )
+    return f"{labels[match.group(1)]}:{'on' if match.group(2)[0] == '开' else 'off'}"
 
 
 def _target_and_argument(

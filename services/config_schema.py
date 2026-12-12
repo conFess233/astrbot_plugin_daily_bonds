@@ -124,6 +124,9 @@ DEFAULT_KEYWORDS: dict[str, list[str]] = {
     "my_collection": ["我的图鉴"],
     "character_info": ["角色信息"],
     "group_stats": ["本群统计"],
+    "character_list": ["角色列表"],
+    "group_rules": ["姻缘规则"],
+    "my_settings": ["姻缘设置"],
 }
 ACTIONS: tuple[str, ...] = tuple(DEFAULT_KEYWORDS)
 MODES = ("wife", "husband", "member")

@@ -57,6 +57,9 @@
   "my_collection": { "label": "我的图鉴", "category": "查询与列表", "folded": true },
   "character_info": { "label": "角色信息回复", "category": "查询与列表", "folded": true },
   "group_stats": { "label": "本群统计回复", "category": "查询与列表", "folded": true },
+  "character_list": { "label": "角色列表回复", "category": "查询与列表", "folded": true },
+  "group_rules": { "label": "本群规则回复", "category": "查询与列表", "folded": true },
+  "my_settings": { "label": "姻缘设置回复", "category": "查询与列表", "folded": true },
   "list_wife": { "label": "老婆列表回复", "category": "查询与列表", "folded": true },
   "list_husband": { "label": "老公列表回复", "category": "查询与列表", "folded": true },
   "list_member": { "label": "群友列表回复", "category": "查询与列表", "folded": true },
@@ -78,6 +81,7 @@
   "target_required": { "label": "没有 @ 人", "category": "通用提示", "scene": "强娶、抢夺、赠送、查亲密度时没有 @ 任何人。" },
   "target_invalid": { "label": "不能选这个人", "category": "通用提示", "scene": "@ 的人不能作为目标；{reason} 会填入原因，例如“这是你自己”“ta 是机器人”“ta 娶的就是你，不用抢”。" },
   "feature_disabled": { "label": "功能已关闭", "category": "通用提示", "scene": "用户使用了被关闭的功能；{feature} 是功能名称，如强娶、抢夺、亲密度排行。" },
+  "opted_out": { "label": "自己关闭了这个玩法", "category": "通用提示", "scene": "用户用“姻缘设置”关闭娶群友或被强娶后，又使用了对应的指令；{setting_command} 是重新开启的指令。" },
   "relation_missing": { "label": "找不到关系", "category": "通用提示" },
   "relation_ambiguous": { "label": "关系有多段匹配", "category": "通用提示", "scene": "抢夺、赠送、离婚时匹配到多段关系，需要写明是哪一段；{candidates} 是候选列表。", "folded": true },
   "command_cooldown": { "label": "通用指令冷却", "category": "通用提示" },
@@ -124,6 +128,9 @@
   "mutual": { "label": "双向奔赴标签", "category": "标题标签", "folded": true },
   "force_slot": { "label": "强娶来源标签", "category": "标题标签", "folded": true },
   "character_info": { "label": "角色信息回复", "category": "标题标签", "folded": true },
-  "group_stats": { "label": "本群统计回复", "category": "标题标签", "folded": true }
+  "group_stats": { "label": "本群统计回复", "category": "标题标签", "folded": true },
+  "character_list": { "label": "角色列表标题", "category": "标题标签", "folded": true },
+  "group_rules": { "label": "本群规则标题", "category": "标题标签", "folded": true },
+  "my_settings": { "label": "姻缘设置标题", "category": "标题标签", "folded": true }
  }
 }

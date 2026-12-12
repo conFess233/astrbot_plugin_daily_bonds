@@ -530,6 +530,7 @@ class GameplayService(GiftMixin):
                 db, scope_id, period_id, mode, target_id
             )
             held_subjects = {str(row["subject_id"]) for row in actor_relationships}
+            opted_out = self._opted_out(db, scope_id) if mode == "member" else set()
             if relation_id is None and subject_id is None:
                 # 不指定对象时只在真正能抢的关系里随机；都不能抢时再由下面报原因。
                 stealable = [
@@ -537,13 +538,18 @@ class GameplayService(GiftMixin):
                     for row in target_relations
                     if row["subject_id"] != actor_id
                     and row["subject_id"] not in held_subjects
+                    and row["subject_id"] not in opted_out
                 ]
                 target_relations = stealable or target_relations
             target_relation = self._choose_owned(
                 target_relations, relation_id, subject_id
             )
-            if target_relation is None:
-                if self._locked_relationship(
+            kept_private = (
+                target_relation is not None
+                and str(target_relation["subject_id"]) in opted_out
+            )
+            if target_relation is None or kept_private:
+                if kept_private or self._locked_relationship(
                     db, scope_id, period_id, mode, target_id, relation_id, subject_id
                 ):
                     return self._record_result(

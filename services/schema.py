@@ -17,7 +17,7 @@ from pathlib import Path
 from astrbot.api import logger
 
 from ..models.errors import StorageError
-from .config_schema import shared_defaults
+from .config_schema import ACTIONS, DEFAULT_KEYWORDS, shared_defaults
 from .settings import merge_sparse, sparse_diff, validate_config
 
 BASELINE_VERSION = 23
@@ -203,10 +203,47 @@ def _structured_group_list(connection: sqlite3.Connection, from_version: int) ->
     )
 
 
+_NEW_ACTIONS = ("character_list", "group_rules", "my_settings")
+
+
+def _keep_custom_keywords(connection: sqlite3.Connection, _from_version: int) -> None:
+    """迁移 029：新增指令的默认关键词与管理员已设置的关键词相同时，让出重复的词。
+
+    关键词跨指令重复会使整份配置无法通过校验，所以为新指令写入不冲突的关键词。
+    """
+
+    for key, text in connection.execute(
+        "SELECT scope_key,value_json FROM settings"
+    ).fetchall():
+        value = json.loads(text)
+        custom = value.get("commands", {}).get("keywords", {})
+        used = {
+            word
+            for action, words in custom.items()
+            if action in ACTIONS
+            for word in words
+        }
+        changed = False
+        for action in _NEW_ACTIONS:
+            words = DEFAULT_KEYWORDS[action]
+            if action in custom or not used.intersection(words):
+                continue
+            free = [word for word in words if word not in used]
+            spare = f"查看{words[0]}"
+            custom[action] = free or [spare]
+            changed = True
+        if changed:
+            connection.execute(
+                "UPDATE settings SET value_json=? WHERE scope_key=?",
+                (json.dumps(value, ensure_ascii=False, allow_nan=False), key),
+            )
+
+
 # 需要在 SQL 之后、同一事务内执行的 Python 数据迁移：{版本: 函数(连接, 原版本)}。
 HOOKS: Mapping[int, Callable[[sqlite3.Connection, int], None]] = {
     24: _sparse_global_settings,
     25: _structured_group_list,
+    29: _keep_custom_keywords,
 }
 # 需要重建被引用的父表、必须在事务外关闭外键检查的迁移版本。
 REBUILDS: frozenset[int] = frozenset()

@@ -97,6 +97,9 @@ ACTION_LABELS: dict[str, str] = {
     "my_collection": "我的图鉴",
     "character_info": "角色信息",
     "group_stats": "本群统计",
+    "character_list": "角色列表",
+    "group_rules": "本群规则",
+    "my_settings": "姻缘设置",
 }
 
 _ACCESS_OPTIONS = (
@@ -361,7 +364,7 @@ def _ai_texts() -> dict[str, FieldText]:
         "llm_replies.max_chars": _T("文案字数上限", "超出视为失败并改发预设。", "字"),
         "sentiment.enabled": _T(
             "AI 好感度评估",
-            "开启后，本群聊天原文会发送给所选模型的提供方，用于判断谁在对谁说话及态度，并据此加减亲密度；原文只在内存中暂存，不写入磁盘。关闭后立即停止收集并清空暂存。",
+            "开启后，本群聊天原文会发送给所选模型的提供方，用于判断谁在对谁说话及态度，并据此加减亲密度；原文只在内存中暂存，不写入磁盘；磁盘上只保留每次评估的加减分，可在“成员 → AI 评估”中按人查看和撤回。关闭本开关后立即停止收集并清空暂存，已有的分数不变。",
         ),
         "sentiment.mode": sentiment(
             "加减方式",

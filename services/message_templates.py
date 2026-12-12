@@ -47,6 +47,7 @@ FIELD_DESCRIPTIONS = {
     "feature": "被关闭的功能名称，如强娶、抢夺、亲密度排行",
     "reason": "不能选这个人的原因，如“这是你自己”“ta 是机器人”",
     "invite_id": "当前赠送邀请编号",
+    "setting_command": "重新开启这一项的指令",
     "accept_keyword": "接受赠送邀请的指令关键词",
     "limit": "待处理赠送邀请数量上限",
     "code": "操作结果代码",
@@ -81,6 +82,7 @@ _VARIABLE_DEFAULTS = {
     "candidates": "",
     "name": "",
     "pity_bonus": "",
+    "setting_command": "姻缘设置",
 }
 
 MESSAGE_CONTEXT: ContextVar[Mapping[str, Any]] = ContextVar(
@@ -104,6 +106,9 @@ IMAGE_KEYS = {
     "my_collection",
     "character_info",
     "group_stats",
+    "character_list",
+    "group_rules",
+    "my_settings",
     "force_success",
     "designated",
     "capacity_full",
@@ -132,6 +137,7 @@ EXTRA_FIELDS = {
     "rank_group_intimacy": {"group_name", "群名"},
     "query_affection": {"name", "target_name", "forward_score", "reverse_score"},
     "group_stats": {"group_name", "群名", "days"},
+    "group_rules": {"group_name", "群名"},
     "force_success": {"pity_bonus"},
     "force_failed": {"pity_bonus"},
 }

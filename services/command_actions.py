@@ -12,6 +12,7 @@ from ..models.command import ParsedCommand
 from ..models.gameplay import Candidate
 from . import game_rules as rules
 from .command_features import FeatureHandler
+from .command_guide import GuideHandler
 from .command_listing import ListingHandler
 from .command_replies import ReplyBuilder, RuntimeReply
 from .game_status import StatusService
@@ -22,6 +23,7 @@ from .message_templates import (
     render_message,
     set_message_values,
 )
+from .preferences import DEFAULT
 from .storage import SQLiteStorage
 
 _MODE_LABELS = {"wife": "老婆", "husband": "老公", "member": "群友"}
@@ -38,6 +40,7 @@ class ActionHandler:
         replies: ReplyBuilder,
         listing: ListingHandler,
         features: FeatureHandler,
+        guide: GuideHandler,
     ) -> None:
         self.storage = storage
         self.gameplay = gameplay
@@ -45,6 +48,7 @@ class ActionHandler:
         self.replies = replies
         self.listing = listing
         self.features = features
+        self.guide = guide
 
     def _other_mode_hint(
         self, values: Mapping[str, Any], mode: str, target_id: str
@@ -76,6 +80,11 @@ class ActionHandler:
 
         if target_id == values["actor_id"]:
             return "target_is_self"
+        preference = values["preferences"].get(target_id, DEFAULT)
+        if values["mode"] == "member" and not preference.join_member:
+            return "target_opted_out"
+        if values["command"].action == "force_member" and not preference.allow_force:
+            return "target_refuses_force"
         if target_id in values["eligible"]:
             return None
         if target_id in values["config"]["access"]["extra_bot_ids"]:
@@ -162,6 +171,12 @@ class ActionHandler:
             return await self.features.character_info(values)
         if command.action == "group_stats":
             return await self.features.group_stats(values)
+        if command.action == "character_list":
+            return await self.guide.character_list(values)
+        if command.action == "group_rules":
+            return await self.guide.group_rules(values)
+        if command.action == "my_settings":
+            return await self.guide.my_settings(values)
         mode = values["mode"]
         mode_config = values["config"]["modes"][mode]
         config = values["config"]

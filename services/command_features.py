@@ -129,7 +129,7 @@ class FeatureHandler:
         avatar = (await self.replies.avatars([values["actor_id"]], config)).get(
             values["actor_id"]
         )
-        return await self._feature_reply(
+        return await self.feature_reply(
             config,
             "my_status",
             "status",
@@ -202,6 +202,9 @@ class FeatureHandler:
             first("my_collection"),
             f"{first('character_info')} <名称或#ID>",
             first("group_stats"),
+            first("character_list"),
+            first("group_rules"),
+            first("my_settings"),
         ]
         if config["display"]["intimacy_rank_enabled"]:
             general.extend([first("rank_intimacy"), first("rank_my_intimacy")])
@@ -224,7 +227,7 @@ class FeatureHandler:
         groups.append({"label": "通用", "commands": general})
         title = render_message(config, "titles", "help")
         notes = [
-            "<参数> 必填、[参数] 可选；@ 需要在 QQ 中选择成员。",
+            "<参数> 必填；@ 需要在 QQ 中选择成员，也可以回复对方的消息代替 @。",
             f"每天 {config['reset']['time']}（{config['reset']['timezone']}）重置。",
         ]
         lines = [title]
@@ -232,7 +235,7 @@ class FeatureHandler:
             f"【{group['label']}】" + " · ".join(group["commands"]) for group in groups
         )
         lines.extend(notes)
-        return await self._feature_reply(
+        return await self.feature_reply(
             config,
             "help",
             "help",
@@ -300,7 +303,7 @@ class FeatureHandler:
                     "more": max(0, len(entries) - _COLLECTION_THUMBNAILS),
                 }
             )
-        return await self._feature_reply(
+        return await self.feature_reply(
             config,
             "my_collection",
             "collection",
@@ -357,7 +360,7 @@ class FeatureHandler:
             candidate = (media_root / info["image"]).resolve()
             if media_root in candidate.parents:
                 image = candidate
-        return await self._feature_reply(
+        return await self.feature_reply(
             config,
             "character_info",
             "collection",
@@ -379,6 +382,11 @@ class FeatureHandler:
             scope_id=values["scope_id"],
             period_id=values["period_id"],
             since=values["now"] - days * 86400,
+            hidden={
+                user_id
+                for user_id, item in values["preferences"].items()
+                if not item.show_rank
+            },
         )
         names = MESSAGE_CONTEXT.get().get("member_names", {})
         group_name = values.get("group_name") or "本群"
@@ -440,7 +448,7 @@ class FeatureHandler:
             )
             if not section["rows"]:
                 lines.append(empty)
-        return await self._feature_reply(
+        return await self.feature_reply(
             config,
             "group_stats",
             "rank",
@@ -449,7 +457,7 @@ class FeatureHandler:
             {"title": title, "tiles": tiles, "sections": sections, "empty_text": empty},
         )
 
-    async def _feature_reply(
+    async def feature_reply(
         self,
         config: Mapping[str, Any],
         key: str,

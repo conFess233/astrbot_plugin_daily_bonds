@@ -24,6 +24,8 @@ MERGES: dict[str, list[tuple[str, dict[str, str]]]] = {
                 "reason": "ta 暂时不能参与（可能被管理员排除、已退群，或插件还没记录到 ta）"
             },
         ),
+        ("errors.target_opted_out", {"reason": "ta 没有参与娶群友"}),
+        ("errors.target_refuses_force", {"reason": "ta 不接受强娶"}),
         ("results.steal_own_partner", {"reason": "ta 娶的就是你，不用抢"}),
         ("results.gift_to_subject", {"reason": "不能把 ta 送给 ta 本人"}),
         ("results.invalid_target", {"reason": "这个指令不能对 ta 使用"}),

@@ -24,6 +24,7 @@ from .avatar_cache import AvatarCache
 from .cards import CardService, RenderHtml
 from .command_actions import ActionHandler
 from .command_features import FeatureHandler
+from .command_guide import GuideHandler
 from .command_listing import ListingHandler
 from .command_parser import parse_command
 from .command_replies import ReplyBuilder, RuntimeReply
@@ -43,13 +44,24 @@ from .onebot import (
     mentioned_user_ids,
     replied_user_id,
 )
+from .preferences import DEFAULT as DEFAULT_PREFERENCE
+from .preferences import OPTIONS, Preference, PreferenceService
 from .sentiment import SentimentService
 from .statistics import StatisticsService, event_key_for
 from .storage import SQLiteStorage
 
 # 不属于单一玩法的查询指令：不受玩法开关限制。
 GENERAL_ACTIONS = frozenset(
-    {"my_status", "help", "my_collection", "character_info", "group_stats"}
+    {
+        "my_status",
+        "help",
+        "my_collection",
+        "character_info",
+        "group_stats",
+        "character_list",
+        "group_rules",
+        "my_settings",
+    }
 )
 # 玩法关闭后仍可查询，并能结束已有关系与邀请。
 MODE_CLOSED_ALLOWED = frozenset(
@@ -72,6 +84,8 @@ MODE_CLOSED_ALLOWED = frozenset(
         *GENERAL_ACTIONS,
     }
 )
+# 自己关闭“娶群友”后不能再使用的指令；列表、离婚与回应邀请仍可用。
+_MEMBER_PLAY = frozenset({"draw_member", "steal_member", "force_member", "gift_member"})
 # 回应邀请与管理员设置不受通用冷却限制。
 COOLDOWN_EXEMPT = frozenset({"gift_accept", "gift_reject", "gift_cancel", "set_wife"})
 
@@ -117,6 +131,7 @@ class CommandRuntime:
         self.statistics = statistics
         self.cards = CardService(render_html)
         self.status = StatusService(storage)
+        self.preferences = PreferenceService(storage)
         self.avatar_cache = AvatarCache(storage.database_path.parent / "avatars")
         # 回复、列表、个人查询与关系操作各自持有所需服务，跨组件调用经由属性。
         self.replies = ReplyBuilder(storage, self.cards, self.avatar_cache)
@@ -126,8 +141,15 @@ class CommandRuntime:
             storage, statistics, self.cards, self.avatar_cache, self.replies
         )
         self.features = FeatureHandler(storage, self.status, self.cards, self.replies)
+        self.guide = GuideHandler(self.status, self.preferences, self.features)
         self.actions = ActionHandler(
-            storage, gameplay, self.status, self.replies, self.listing, self.features
+            storage,
+            gameplay,
+            self.status,
+            self.replies,
+            self.listing,
+            self.features,
+            self.guide,
         )
         self._eligibility: dict[int, tuple[str, frozenset[str]]] = {}
         # 作用域编号与会话标识在运行期很少变化，避免每条消息都写库。
@@ -202,7 +224,9 @@ class CommandRuntime:
         command, syntax_error = (
             (None, None)
             if raw_event.post_type == "notice"
-            else self._parse(raw_event.segments, config, bot_ids)
+            else self._parse(
+                raw_event.segments, config, bot_ids, replied_user_id(event)
+            )
         )
         try:
             members = await self.adapter.group_members(
@@ -345,6 +369,20 @@ class CommandRuntime:
         mode_config = config["modes"][mode]
         if not mode_config["enabled"] and command.action not in MODE_CLOSED_ALLOWED:
             return render_message(config, "errors", "mode_closed")
+        preferences = await asyncio.to_thread(self.preferences.load, scope_id)
+        closed = _closed_by_self(
+            command.action, preferences.get(raw_event.sender_id, DEFAULT_PREFERENCE)
+        )
+        if closed is not None:
+            label = OPTIONS[closed][0]
+            keyword = config["commands"]["keywords"]["my_settings"][0]
+            return render_message(
+                config,
+                "errors",
+                "opted_out",
+                feature=label,
+                setting_command=f"{keyword} {label} 开",
+            )
 
         cooldown_seconds = config["commands"]["cooldown_seconds"]
         cooldown_claimed = bool(
@@ -397,7 +435,13 @@ class CommandRuntime:
                     group_id=scope.group_id,
                     group_name=await self.adapter.group_name(scope)
                     if command.action
-                    in {"rank_intimacy", "rank_activity", "rank_force", "group_stats"}
+                    in {
+                        "rank_intimacy",
+                        "rank_activity",
+                        "rank_force",
+                        "group_stats",
+                        "group_rules",
+                    }
                     else "",
                     config=config,
                     revision=revision,
@@ -405,6 +449,7 @@ class CommandRuntime:
                     payload_hash=payload_hash,
                     now=raw_event.observed_at,
                     eligible=eligible,
+                    preferences=preferences,
                 )
         except (StorageError, ValueError) as exc:
             reply = render_message(config, "errors", "operation_error", detail=str(exc))
@@ -597,7 +642,11 @@ class CommandRuntime:
         self._member_views.clear()
 
     def _parse(
-        self, segments: Any, config: Mapping[str, Any], bot_ids: set[str]
+        self,
+        segments: Any,
+        config: Mapping[str, Any],
+        bot_ids: set[str],
+        replied_id: str | None = None,
     ) -> tuple[Any, CommandSyntaxError | None]:
         """按本群关键词与前缀识别指令；普通聊天返回 (None, None)。"""
 
@@ -631,6 +680,7 @@ class CommandRuntime:
                     "allow_leading_bot_mention"
                 ],
                 allow_prefix=True,
+                replied_id=replied_id,
             )
         except CommandSyntaxError as exc:
             syntax_error = exc
@@ -871,6 +921,16 @@ def _action_mode(action: str) -> str | None:
         *GENERAL_ACTIONS,
     }:
         return "wife"
+    return None
+
+
+def _closed_by_self(action: str, preference: Preference) -> str | None:
+    """指令因触发者自己的设置而不可用时，返回对应的设置项。"""
+
+    if action in _MEMBER_PLAY and not preference.join_member:
+        return "join_member"
+    if action == "force_member" and not preference.allow_force:
+        return "allow_force"
     return None
 
 
