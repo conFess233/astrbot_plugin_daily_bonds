@@ -264,6 +264,8 @@ export default {
   },
   async show(params) {
     if (params?.status !== undefined) { showTab("characters"); statusSelect.value = params.status; await setFilter({ status: params.status }); }
+    // 图片文件丢失时角色仍登记着图片，列表里看不出来，由运行检查带过来。
+    if (params?.refill) refill.hidden = false;
     if (params?.batch) await openBatch();
   },
   refresh: () => Promise.all([loadAll(), editor.reload()]),

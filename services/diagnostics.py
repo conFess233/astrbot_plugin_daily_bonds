@@ -139,8 +139,8 @@ class DiagnosticsService:
         if lost:
             return (
                 "bad",
-                f"{lost} 张图片的文件丢失，会导致备份失败；请补下或重新上传。",
-                {"module": "catalog", "params": {"status": ""}},
+                f"{lost} 张图片的文件丢失，会导致备份失败。内置角色可在角色页补下，自己上传的请重新上传。",
+                {"module": "catalog", "params": {"status": "", "refill": True}},
             )
         if missing:
             return "warn", f"{missing} 个启用的角色没有图片，群里不会抽到它们。", target
