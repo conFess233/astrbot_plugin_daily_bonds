@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..models.errors import ConfigurationError
-from .message_merge import MESSAGE_ALIASES, SYSTEM_MESSAGES
+from .message_aliases import MESSAGE_ALIASES, SYSTEM_MESSAGES
 
 _FORMATTER = string.Formatter()
 # 每条回复（含 text）最多的预设数量，管理页 + 号使用同一上限。

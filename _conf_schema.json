@@ -4,18 +4,5 @@
     "default": true,
     "description": "启用插件",
     "hint": "关闭后插件不启动。玩法、文案、群级覆盖和回复形式请在插件管理页「今日姻缘」中编辑。"
-  },
-  "settings": {
-    "type": "dict",
-    "default": {},
-    "invisible": true,
-    "description": "旧版配置迁移暂存",
-    "hint": "仅用于从 0.1.x 导入原生配置页中的业务配置，导入后自动清空。"
-  },
-  "_settings_revision": {
-    "type": "int",
-    "default": 0,
-    "invisible": true,
-    "description": "旧版配置修订号"
   }
 }

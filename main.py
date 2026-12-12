@@ -19,7 +19,6 @@ from .services.catalog.core import CatalogService
 from .services.command_replies import RuntimeReply
 from .services.command_runtime import CommandRuntime
 from .services.gameplay import GameplayService
-from .services.host_config import import_legacy_host_settings
 from .services.llm import LLMService
 from .services.message_chain import bypass_host_quote, reply_chain
 from .services.message_templates import IMAGE_TOKEN
@@ -64,7 +63,6 @@ class DailyBondsPlugin(Star):
         storage = SQLiteStorage(data_dir / "state.sqlite3")
         try:
             await asyncio.to_thread(storage.open)
-            await asyncio.to_thread(import_legacy_host_settings, self.config, storage)
             settings, _ = await asyncio.to_thread(storage.get_settings)
             catalog = CatalogService(
                 storage,

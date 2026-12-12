@@ -10,7 +10,7 @@ from collections import Counter
 from functools import lru_cache
 from typing import Any
 
-from .message_merge import MESSAGE_ALIASES
+from .message_aliases import MESSAGE_ALIASES
 from .settings import default_config
 from .storage import SQLiteStorage
 
