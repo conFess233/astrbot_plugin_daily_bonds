@@ -10,8 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+
+from astrbot.api import logger
 
 from ..models.errors import StorageError
 from .config_schema import shared_defaults
@@ -126,8 +129,8 @@ def _sparse_global_settings(connection: sqlite3.Connection, _from_version: int) 
     ).fetchone()
     if row is None:
         return
+    # 不在这里校验：群名单的旧格式由迁移 025 转换后再统一校验。
     full = merge_sparse(shared_defaults(), json.loads(row[0]))
-    validate_config(full)
     connection.execute(
         "UPDATE settings SET value_json=? WHERE scope_key='global'",
         (
@@ -140,9 +143,70 @@ def _sparse_global_settings(connection: sqlite3.Connection, _from_version: int) 
     )
 
 
+def _structured_group_list(connection: sqlite3.Connection, from_version: int) -> None:
+    """迁移 025：群名单从 JSON 三元组字符串改为 {self_id, group_id}。
+
+    无法识别的条目（例如只写了群号）在 0.5.x 本来就不生效；不猜测机器人号，
+    从名单移除并写进升级报告，提醒管理员重新添加。
+    """
+
+    row = connection.execute(
+        "SELECT value_json FROM settings WHERE scope_key='global'"
+    ).fetchone()
+    if row is None:
+        return
+    value = json.loads(row[0])
+    groups = value.get("access", {}).get("groups", {})
+    entries = groups.get("ids")
+    if not isinstance(entries, list):
+        return
+    converted: list[dict[str, str]] = []
+    dropped: list[str] = []
+    for entry in entries:
+        try:
+            triple = json.loads(entry) if isinstance(entry, str) else None
+        except ValueError:
+            triple = None
+        if (
+            isinstance(triple, list)
+            and len(triple) == 3
+            and all(str(part).isdecimal() for part in triple[1:])
+        ):
+            item = {"self_id": str(triple[1]), "group_id": str(triple[2])}
+            if item not in converted:
+                converted.append(item)
+        else:
+            dropped.append(str(entry))
+    groups["ids"] = converted
+    validate_config(merge_sparse(shared_defaults(), value))
+    connection.execute(
+        "UPDATE settings SET value_json=? WHERE scope_key='global'",
+        (json.dumps(value, ensure_ascii=False, allow_nan=False),),
+    )
+    if not dropped:
+        return
+    notes = [
+        f"群名单条目“{entry}”无法识别（缺少机器人号），在旧版本中也不生效，"
+        "已从名单移除；请在管理页按“机器人号/群号”重新添加。"
+        for entry in dropped
+    ]
+    logger.warning("今日姻缘：%s", "；".join(notes))
+    connection.execute(
+        "INSERT INTO migration_reports(id,source,from_version,to_version,report_json,created_at) VALUES(?,?,?,?,?,unixepoch())",
+        (
+            str(uuid.uuid4()),
+            "database",
+            from_version,
+            25,
+            json.dumps({"settings": {"global": notes}}, ensure_ascii=False),
+        ),
+    )
+
+
 # 需要在 SQL 之后、同一事务内执行的 Python 数据迁移：{版本: 函数(连接, 原版本)}。
 HOOKS: Mapping[int, Callable[[sqlite3.Connection, int], None]] = {
     24: _sparse_global_settings,
+    25: _structured_group_list,
 }
 # 需要重建被引用的父表、必须在事务外关闭外键检查的迁移版本。
 REBUILDS: frozenset[int] = frozenset()

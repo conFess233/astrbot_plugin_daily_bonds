@@ -207,7 +207,7 @@ export const FLOAT_CONFIG_PATHS = new Set([
   ...["wife", "husband", "member"].flatMap((mode) => [`modes.${mode}.steal_intimacy_bonus`, `modes.${mode}.steal_probability_max`]),
 ]);
 export const CONFIG_HINTS = {
-  "access.groups.ids": "每行一个群身份 ID。",
+  "access.groups.ids": "每行一个“机器人号/群号”，例如 123456789/987654321；同一个群有多个机器人时分别添加。",
   "access.users.ids": "每行一个 QQ 数字 ID；空白名单会拒绝全部用户。",
   "access.extra_bot_ids": "每行一个机器人 QQ 数字 ID。",
   "access.extra_admin_ids": "每行一个 QQ 数字 ID，可使用 /设置老婆 命令；仅全局设置，群级不能修改管理员身份。",

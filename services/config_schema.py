@@ -469,7 +469,9 @@ def check_field(field: Field, value: Any) -> None:
             r"(?:[01]\d|2[0-3]):[0-5]\d", value
         ):
             raise ConfigurationError(f"{path} 必须使用 HH:mm 格式")
-    elif kind in {"text_list", "qq_list", "group_list"}:
+    elif kind == "group_list":
+        _check_group_list(path, value)
+    elif kind in {"text_list", "qq_list"}:
         _check_string_list(path, value)
         if kind == "qq_list" and any(not item.isdecimal() for item in value):
             raise ConfigurationError("用户和机器人名单必须使用 QQ 数字字符串")
@@ -506,6 +508,27 @@ def check_field(field: Field, value: Any) -> None:
         )
     ):
         raise ConfigurationError(f"{path} 必须是最多30项、每项1～80字符的文本数组")
+
+
+def _check_group_list(path: str, values: Any) -> None:
+    """群名单每项是 {"self_id": 机器人号, "group_id": 群号}，都是数字字符串。"""
+
+    if not isinstance(values, list) or any(
+        not isinstance(item, Mapping)
+        or set(item) != {"self_id", "group_id"}
+        or not all(
+            isinstance(item[key], str) and item[key].isdecimal()
+            for key in ("self_id", "group_id")
+        )
+        for item in values
+    ):
+        raise ConfigurationError(
+            f"{path} 每项必须是机器人号与群号（数字），例如 "
+            '{"self_id": "123456", "group_id": "654321"}'
+        )
+    keys = [(item["self_id"], item["group_id"]) for item in values]
+    if len(keys) != len(set(keys)):
+        raise ConfigurationError(f"{path} 不可包含重复项")
 
 
 def _check_string_list(path: str, values: Any) -> None:

@@ -43,7 +43,19 @@ export function configLeaves(config, prefix = "") {
   });
 }
 
+// 群名单每项是 {self_id, group_id}，在文本框里按“机器人号/群号”逐行编辑。
+const GROUP_LIST_PATH = "access.groups.ids";
+
+function parseGroupLines(raw) {
+  return raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+    const match = /^(\d+)\s*\/\s*(\d+)$/.exec(line);
+    if (!match) throw new Error(`群名单“${line}”格式不对：每行写“机器人号/群号”，例如 123456789/987654321。`);
+    return { self_id: match[1], group_id: match[2] };
+  });
+}
+
 export function displayValue(path, value) {
+  if (path === GROUP_LIST_PATH) return value.map((item) => `${item.self_id}/${item.group_id}`).join("\n");
   // 回复文案本身可以换行，不能像普通名单那样按行拼接。
   if (isVariantPath(path)) return JSON.stringify(value);
   if (Array.isArray(value)) return value.join("\n");
@@ -69,7 +81,8 @@ export function serializeDraft(saved, global, values, overridePaths, scoped, flo
     let value = original;
     if (scoped && !overridePaths.has(path)) value = configAt(global, path);
     else if (raw !== displayValue(path, original)) {
-      if (isVariantPath(path)) value = JSON.parse(raw);
+      if (path === GROUP_LIST_PATH) value = parseGroupLines(raw);
+      else if (isVariantPath(path)) value = JSON.parse(raw);
       else if (Array.isArray(original)) value = raw.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
       else if (typeof original === "boolean") value = raw;
       else if (typeof original === "number") {

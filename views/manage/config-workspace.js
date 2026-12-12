@@ -126,6 +126,7 @@ function diffText(path, value) {
     const ids = String(value).split("\n").filter(Boolean);
     return ids.map((id) => state.pools.find((pool) => pool.id === id)?.name || id).join("、") || "（未选择）";
   }
+  if (path === "access.groups.ids" && Array.isArray(value)) value = displayValue(path, value);
   const text = Array.isArray(value) ? value.join("、") : String(value).replaceAll("\n", "、");
   if (!text.trim()) return "（空）";
   return Array.from(text).length > 36 ? `${Array.from(text).slice(0, 36).join("")}…` : text;
@@ -714,8 +715,8 @@ function createConfigField(path, value) {
   } else if (Array.isArray(value)) {
     input = document.createElement("textarea");
     input.rows = Math.min(Math.max(value.length + 1, 2), 5);
-    input.value = value.join("\n");
-    input.placeholder = "每行一项";
+    input.value = displayValue(path, value);
+    input.placeholder = path === "access.groups.ids" ? "机器人号/群号，每行一个" : "每行一项";
   } else if (PROMPT_FIELDS[path]) {
     const [rows, maxLength, placeholder] = PROMPT_FIELDS[path];
     input = document.createElement("textarea");
