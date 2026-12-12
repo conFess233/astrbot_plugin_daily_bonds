@@ -108,6 +108,7 @@ SYSTEM_MESSAGES: dict[str, str] = {
     "results.unknown_result": "操作未完成：{code}",
     "errors.operation_error": "{detail}",
     "errors.syntax_error": "{detail}",
+    "errors.members_unavailable": "暂时读取不到群成员列表，请稍后再试。",
 }
 
 # 0.3.2 的默认文案（被合并、拆分或移除的条目）；与之相同即视为没有自定义。

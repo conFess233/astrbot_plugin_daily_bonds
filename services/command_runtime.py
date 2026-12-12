@@ -190,13 +190,25 @@ class CommandRuntime:
         global_config, global_revision, config, local_revision, period = loaded
 
         bot_ids = self.access.bot_ids(config, scope.self_id)
-        members = await self.adapter.group_members(
-            scope,
-            scope_id,
-            ttl_seconds=config["members"]["cache_ttl_seconds"],
-            bot_ids=bot_ids,
-            now=now,
+        # 先识别指令：成员列表不可用时，仍能判断这条消息是否需要回应。
+        command, syntax_error = (
+            (None, None)
+            if raw_event.post_type == "notice"
+            else self._parse(raw_event.segments, config, bot_ids)
         )
+        try:
+            members = await self.adapter.group_members(
+                scope,
+                scope_id,
+                ttl_seconds=config["members"]["cache_ttl_seconds"],
+                bot_ids=bot_ids,
+                now=now,
+            )
+        except StorageError:
+            logger.warning("今日姻缘：群 %s 成员列表不可用。", scope.group_id, exc_info=True)
+            return await self._members_unavailable(
+                event, raw_event.sender_id, command, syntax_error, config, bot_ids
+            )
         names, eligible = self._member_view(
             scope_id, members, config, (global_revision, local_revision)
         )
@@ -242,39 +254,6 @@ class CommandRuntime:
                 now=raw_event.observed_at,
             )
             return None
-        prefixes = list(config["commands"]["extra_prefixes"])
-        if config["commands"]["allow_host_prefix"]:
-            try:
-                host_prefix = self.context.get_config().get("wake_prefix", [])
-            except Exception:  # noqa: BLE001 - 宿主接口边界：失败时跳过或降级
-                logger.warning(
-                    "今日姻缘：读取宿主命令前缀失败，使用裸关键词。", exc_info=True
-                )
-                host_prefix = []
-            if isinstance(host_prefix, str) and host_prefix:
-                prefixes.append(host_prefix)
-            elif isinstance(host_prefix, (list, tuple)):
-                prefixes.extend(
-                    prefix
-                    for prefix in host_prefix
-                    if isinstance(prefix, str) and prefix
-                )
-        syntax_error: CommandSyntaxError | None = None
-        command = None
-        try:
-            command = parse_command(
-                raw_event.segments,
-                config["commands"]["keywords"],
-                bot_ids=bot_ids,
-                prefixes=prefixes,
-                allow_bare=config["commands"]["allow_bare"],
-                allow_leading_bot_mention=config["commands"][
-                    "allow_leading_bot_mention"
-                ],
-                allow_prefix=True,
-            )
-        except CommandSyntaxError as exc:
-            syntax_error = exc
         stats_enabled = bool(
             config["statistics"]["intimacy_enabled"]
             or config["statistics"]["activity_enabled"]
@@ -605,6 +584,72 @@ class CommandRuntime:
         self._eligibility.clear()
         self._scope_ids.clear()
         self._member_views.clear()
+
+    def _parse(
+        self, segments: Any, config: Mapping[str, Any], bot_ids: set[str]
+    ) -> tuple[Any, CommandSyntaxError | None]:
+        """按本群关键词与前缀识别指令；普通聊天返回 (None, None)。"""
+
+        prefixes = list(config["commands"]["extra_prefixes"])
+        if config["commands"]["allow_host_prefix"]:
+            try:
+                host_prefix = self.context.get_config().get("wake_prefix", [])
+            except Exception:  # noqa: BLE001 - 宿主接口边界：失败时跳过或降级
+                logger.warning(
+                    "今日姻缘：读取宿主命令前缀失败，使用裸关键词。", exc_info=True
+                )
+                host_prefix = []
+            if isinstance(host_prefix, str) and host_prefix:
+                prefixes.append(host_prefix)
+            elif isinstance(host_prefix, (list, tuple)):
+                prefixes.extend(
+                    prefix
+                    for prefix in host_prefix
+                    if isinstance(prefix, str) and prefix
+                )
+        syntax_error: CommandSyntaxError | None = None
+        command = None
+        try:
+            command = parse_command(
+                segments,
+                config["commands"]["keywords"],
+                bot_ids=bot_ids,
+                prefixes=prefixes,
+                allow_bare=config["commands"]["allow_bare"],
+                allow_leading_bot_mention=config["commands"][
+                    "allow_leading_bot_mention"
+                ],
+                allow_prefix=True,
+            )
+        except CommandSyntaxError as exc:
+            syntax_error = exc
+        return command, syntax_error
+
+    async def _members_unavailable(
+        self,
+        event: Any,
+        sender_id: str,
+        command: Any,
+        syntax_error: CommandSyntaxError | None,
+        config: Mapping[str, Any],
+        bot_ids: set[str],
+    ) -> str | RuntimeReply | None:
+        """成员列表拿不到时不计统计、不做资格对账；只给指令一个明确答复。"""
+
+        if command is None and syntax_error is None:
+            return None
+        if sender_id in bot_ids or not self.access.user_allowed(config, sender_id):
+            return None
+        event.should_call_llm(True)
+        if syntax_error is not None:
+            return render_message(
+                config, "errors", "syntax_error", detail=str(syntax_error)
+            )
+        if command.action == "help":
+            # 帮助只依赖本群配置，不需要成员名单。
+            set_message_values(render=config["render"])
+            return await self.features.help({"config": config})
+        return render_message(config, "errors", "members_unavailable")
 
     def _load_scope_state(
         self, scope: Scope, scope_id: int, now: int

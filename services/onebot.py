@@ -17,6 +17,8 @@ from .storage import SQLiteStorage
 # 成员列表拉取失败时，最多沿用多久之前成功拉取的名单，以及失败后多久再试。
 MEMBER_STALE_GRACE_SECONDS = 3600
 MEMBER_RETRY_SECONDS = 30
+# 冷启动拉取失败时可沿用的数据库成员名单最长年龄。
+MEMBER_PERSISTED_GRACE_SECONDS = 7 * 86400
 # 群名缓存时长：改名后最迟这么久在排行标题中生效。
 GROUP_NAME_TTL_SECONDS = 600
 
@@ -168,6 +170,24 @@ class OneBotAdapter:
                         exc_info=True,
                     )
                     return cached[1]
+                # 重载后内存里没有名单：沿用上次成功拉取时写入数据库的成员，
+                # 避免冷启动遇到接口故障时整群无响应。
+                stored = await asyncio.to_thread(
+                    _load_members,
+                    self.storage,
+                    scope_id,
+                    bot_ids | {scope.self_id},
+                    now - MEMBER_PERSISTED_GRACE_SECONDS,
+                )
+                if stored:
+                    self._members[key] = (monotonic_now + MEMBER_RETRY_SECONDS, stored)
+                    logger.warning(
+                        "今日姻缘：群 %s 成员列表拉取失败，沿用数据库中的 %d 名成员。",
+                        scope.group_id,
+                        len(stored),
+                        exc_info=True,
+                    )
+                    return stored
                 if isinstance(exc, StorageError):
                     raise
                 raise StorageError(
@@ -297,6 +317,27 @@ def _member(row: Mapping[str, Any], known_bots: set[str]) -> MemberRecord:
     nickname = str(row.get("nickname") or user_id)
     card = str(row.get("card") or "")
     return MemberRecord(user_id, nickname, card, user_id in known_bots)
+
+
+def _load_members(
+    storage: SQLiteStorage, scope_id: int, bot_ids: set[str], since: int
+) -> tuple[MemberRecord, ...]:
+    """读取上次成功拉取时在群内的成员；记录过旧时返回空。"""
+
+    with storage.read() as db:
+        rows = db.execute(
+            "SELECT user_id,nickname,card,is_known_bot FROM members WHERE scope_id=? AND is_present=1 AND last_observed_at>=? ORDER BY user_id",
+            (scope_id, since),
+        ).fetchall()
+    return tuple(
+        MemberRecord(
+            str(row["user_id"]),
+            str(row["nickname"] or ""),
+            str(row["card"] or ""),
+            bool(row["is_known_bot"]) or str(row["user_id"]) in bot_ids,
+        )
+        for row in rows
+    )
 
 
 def _save_members(
